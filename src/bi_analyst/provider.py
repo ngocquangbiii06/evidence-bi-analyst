@@ -7,6 +7,7 @@ import json
 import os
 from dataclasses import dataclass
 from typing import Literal, Protocol, Self
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import Field, model_validator
@@ -229,3 +230,191 @@ class OpenAIAdapter:
             usage["input_tokens"],
             usage["output_tokens"],
         )
+
+
+def _validate_https_base_url(raw: str) -> str:
+    if not raw or not raw.startswith("https://") or any(
+        ch.isspace() or ord(ch) < 32 for ch in raw
+    ):
+        raise BIError(
+            "ENDPOINT_DENIED",
+            "Provider base URL must be a valid HTTPS URL without whitespace.",
+        )
+    cleaned = raw.rstrip("/")
+    parsed = urlsplit(cleaned)
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise BIError("ENDPOINT_DENIED", "Provider base URL has an invalid port.") from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or "@" in parsed.netloc
+        or "\\" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise BIError(
+            "ENDPOINT_DENIED",
+            "Provider base URL must have a valid HTTPS host without userinfo.",
+        )
+    return cleaned
+
+
+class OpenAICompatibleAdapter:
+    """Chat Completions tool-calling adapter for OpenAI, Groq, Gemini, and compatible HTTPS APIs."""
+
+    name = "openai_compatible"
+    is_live = True
+    DEFAULT_BASE_URL = "https://api.openai.com/v1"
+
+    def __init__(
+        self,
+        model: str | None = None,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        api_key_env: str = "OPENAI_API_KEY",
+        purpose: str = "analysis",
+        transport=None,
+    ):
+        if purpose not in STAGE_INSTRUCTIONS:
+            raise BIError("STAGE_DENIED", "Unknown structured generation stage.")
+        resolved_model = model or os.getenv("BI_ANALYST_LLM_MODEL") or os.getenv("OPENAI_MODEL")
+        if not resolved_model or not resolved_model.strip() or len(resolved_model) > 100:
+            raise BIError("MODEL_REQUIRED", "Choose an explicit API model before running.")
+        raw_base = base_url or os.getenv("BI_ANALYST_LLM_BASE_URL") or self.DEFAULT_BASE_URL
+        cleaned = _validate_https_base_url(raw_base)
+        self.model = resolved_model.strip()
+        self.purpose = purpose
+        self.base_url = cleaned
+        self.ENDPOINT = (
+            cleaned if cleaned.endswith("/chat/completions") else f"{cleaned}/chat/completions"
+        )
+        self._explicit_key = api_key
+        self.api_key_env = api_key_env
+        self.transport = transport
+
+    def _resolve_api_key(self) -> str:
+        candidates = (
+            self._explicit_key,
+            os.getenv(self.api_key_env),
+            os.getenv("BI_ANALYST_API_KEY"),
+            os.getenv("OPENAI_API_KEY"),
+            os.getenv("GROQ_API_KEY"),
+            os.getenv("GEMINI_API_KEY"),
+        )
+        for value in candidates:
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        raise BIError(
+            "API_KEY_MISSING",
+            "Configure an API key in the environment before live provider calls.",
+        )
+
+    def invoke(self, payload, schema, max_output_tokens, timeout) -> ModelReply:
+        key = self._resolve_api_key()
+        body = {
+            "model": self.model,
+            "temperature": 0,
+            "max_tokens": max_output_tokens,
+            "messages": [
+                {"role": "system", "content": STAGE_INSTRUCTIONS[self.purpose]},
+                {"role": "user", "content": canonical(payload)},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "submit_action",
+                        "description": "Submit a proposal for the specified structured stage.",
+                        "parameters": schema,
+                    },
+                }
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "submit_action"}},
+        }
+        try:
+            with httpx.Client(
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+                transport=self.transport,
+            ) as client:
+                with client.stream(
+                    "POST",
+                    self.ENDPOINT,
+                    headers={"Authorization": f"Bearer {key}"},
+                    json=body,
+                ) as response:
+                    if response.status_code == 429 or response.status_code >= 500:
+                        raise BIError("PROVIDER_TRANSIENT", "Provider is temporarily unavailable.")
+                    if response.status_code != 200:
+                        raise BIError(
+                            "PROVIDER_REJECTED",
+                            "Provider rejected the request; check account/model configuration.",
+                        )
+                    chunks = bytearray()
+                    for chunk in response.iter_bytes():
+                        chunks.extend(chunk)
+                        if len(chunks) > 1_048_576:
+                            raise BIError("RESPONSE_LIMIT", "Provider response exceeds its limit.")
+            data = json.loads(chunks)
+        except httpx.HTTPError:
+            raise BIError(
+                "PROVIDER_TRANSIENT", "Provider connection failed or timed out."
+            ) from None
+        except ValueError:
+            raise BIError("PROVIDER_FORMAT", "Provider returned an invalid response.") from None
+        if not isinstance(data, dict):
+            raise BIError("PROVIDER_FORMAT", "Provider returned an invalid response shape.")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise BIError("PROVIDER_FORMAT", "Provider returned an invalid choices shape.")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise BIError("PROVIDER_FORMAT", "Provider returned an invalid message shape.")
+        tool_calls = message.get("tool_calls")
+        if (
+            not isinstance(tool_calls, list)
+            or len(tool_calls) != 1
+            or not isinstance(tool_calls[0], dict)
+        ):
+            raise BIError(
+                "PROVIDER_REFUSED_OR_INCOMPLETE",
+                "Provider did not complete a single permitted action.",
+            )
+        function = tool_calls[0].get("function")
+        if (
+            not isinstance(function, dict)
+            or function.get("name") != "submit_action"
+            or not isinstance(function.get("arguments"), str)
+        ):
+            raise BIError(
+                "PROVIDER_REFUSED_OR_INCOMPLETE",
+                "Provider did not complete a single permitted action.",
+            )
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            raise BIError("PROVIDER_FORMAT", "Provider returned invalid usage metadata.")
+        input_tokens = (
+            usage.get("prompt_tokens")
+            if usage.get("prompt_tokens") is not None
+            else usage.get("input_tokens")
+        )
+        output_tokens = (
+            usage.get("completion_tokens")
+            if usage.get("completion_tokens") is not None
+            else usage.get("output_tokens")
+        )
+        if (
+            type(input_tokens) is not int
+            or input_tokens < 0
+            or type(output_tokens) is not int
+            or output_tokens < 0
+        ):
+            raise BIError("PROVIDER_FORMAT", "Provider returned invalid usage metadata.")
+        return ModelReply(function["arguments"], input_tokens, output_tokens)
+
+
+from .replay_fixtures import ReplayAdapter as ReplayAdapter  # noqa: E402

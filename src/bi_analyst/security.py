@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 from .analytics import Analytics
-from .contracts import AnalysisRequest, DataPolicy, canonical, fingerprint
+from .contracts import AnalysisRequest, BusinessContract, DataPolicy, canonical, fingerprint
 from .errors import BIError
 
 FORBIDDEN_TEXT = re.compile(
@@ -71,6 +73,8 @@ class PayloadBuilder:
         self.policy = policy
         self.reviewed_question_authorized = False
         self.reviewed_question_profile: ReviewedEvaluationProfile | None = None
+        self.interactive_question_authorized = False
+        self._interactive_binding: tuple[str | None, str | None, str | None] | None = None
         self.m5_reviewed_profile = m5_reviewed_profile
         self.m5_initial_hypothesis = m5_initial_hypothesis
         self.policy_hash = fingerprint(policy)
@@ -89,33 +93,94 @@ class PayloadBuilder:
 
     def authorize_cloud(self):
         p = self.policy
-        if p.mode != "demo_cloud" or not p.external_llm_enabled:
+        if p.mode == "demo_cloud":
+            if not p.external_llm_enabled:
+                raise BIError("EGRESS_DENIED", "External LLM requests are disabled by policy.")
+            if "analysis" not in p.approved_stages:
+                raise BIError("STAGE_DENIED", "Analysis is not approved for cloud processing.")
+            if p.dataset_class not in {"synthetic", "public"}:
+                raise BIError(
+                    "DATA_CLASS_DENIED",
+                    "This build only permits approved synthetic/public data for cloud use.",
+                )
+            if self.engine.dataset.sha256 not in p.approved_dataset_hashes:
+                raise BIError(
+                    "DATASET_NOT_APPROVED", "Dataset hash is not approved for cloud processing."
+                )
+            if p.approved_endpoint != "https://api.openai.com/v1/responses":
+                raise BIError("ENDPOINT_DENIED", "No approved provider endpoint.")
+            if self.request.metric_id not in p.approved_metrics:
+                raise BIError("METRIC_DENIED", "The metric is not approved for external processing.")
+            if not set(self.request.dimensions + list(self.request.filters)).issubset(
+                p.approved_dimensions
+            ):
+                raise BIError(
+                    "DIMENSION_DENIED",
+                    "A requested dimension is not approved for external processing.",
+                )
+            if fingerprint(p) != self.policy_hash:
+                raise BIError(
+                    "POLICY_CHANGED",
+                    "Policy changed during the run; restart with reviewed settings.",
+                )
+        elif p.mode == "interactive_agent":
+            if not self.engine.contract.confirmed:
+                raise BIError(
+                    "SEMANTICS_UNCONFIRMED",
+                    "Business semantics must be confirmed before interactive analysis.",
+                )
+            if "analysis" not in p.approved_stages:
+                raise BIError(
+                    "STAGE_DENIED", "Analysis is not approved for interactive processing."
+                )
+            if p.dataset_class not in {"synthetic", "public"}:
+                raise BIError(
+                    "DATA_CLASS_DENIED",
+                    "Interactive agent only permits approved synthetic/public datasets.",
+                )
+            if self.engine.dataset.sha256 not in p.approved_dataset_hashes:
+                raise BIError(
+                    "DATASET_NOT_APPROVED",
+                    "Dataset hash is not approved for interactive processing.",
+                )
+            if self.request.metric_id not in p.approved_metrics:
+                raise BIError(
+                    "METRIC_DENIED", "The metric is not approved for interactive processing."
+                )
+            if not set(self.request.dimensions + list(self.request.filters)).issubset(
+                p.approved_dimensions
+            ):
+                raise BIError(
+                    "DIMENSION_DENIED",
+                    "A requested dimension is not approved for interactive processing.",
+                )
+            if FORBIDDEN_TEXT.search(self.request.question):
+                raise BIError(
+                    "SENSITIVE_TEXT",
+                    "Question contains potentially sensitive content; redact it locally.",
+                )
+            if p.external_llm_enabled:
+                if not p.approved_endpoint or not p.approved_endpoint.startswith("https://"):
+                    raise BIError("ENDPOINT_DENIED", "No approved HTTPS provider endpoint.")
+                if not (
+                    math.isfinite(p.max_cost_usd)
+                    and math.isfinite(p.input_usd_per_million)
+                    and math.isfinite(p.output_usd_per_million)
+                    and p.max_cost_usd > 0
+                    and p.input_usd_per_million > 0
+                    and p.output_usd_per_million > 0
+                ):
+                    raise BIError(
+                        "BUDGET_REQUIRED",
+                        "Configure a finite budget and model token rates before live calls.",
+                    )
+            if fingerprint(p) != self.policy_hash:
+                raise BIError(
+                    "POLICY_CHANGED",
+                    "Policy changed during the run; restart with reviewed settings.",
+                )
+        else:
             raise BIError("EGRESS_DENIED", "External LLM requests are disabled by policy.")
-        if "analysis" not in p.approved_stages:
-            raise BIError("STAGE_DENIED", "Analysis is not approved for cloud processing.")
-        if p.dataset_class not in {"synthetic", "public"}:
-            raise BIError(
-                "DATA_CLASS_DENIED",
-                "This build only permits approved synthetic/public data for cloud use.",
-            )
-        if self.engine.dataset.sha256 not in p.approved_dataset_hashes:
-            raise BIError(
-                "DATASET_NOT_APPROVED", "Dataset hash is not approved for cloud processing."
-            )
-        if p.approved_endpoint != "https://api.openai.com/v1/responses":
-            raise BIError("ENDPOINT_DENIED", "No approved provider endpoint.")
-        if self.request.metric_id not in p.approved_metrics:
-            raise BIError("METRIC_DENIED", "The metric is not approved for external processing.")
-        if not set(self.request.dimensions + list(self.request.filters)).issubset(
-            p.approved_dimensions
-        ):
-            raise BIError(
-                "DIMENSION_DENIED", "A requested dimension is not approved for external processing."
-            )
-        if fingerprint(p) != self.policy_hash:
-            raise BIError(
-                "POLICY_CHANGED", "Policy changed during the run; restart with reviewed settings."
-            )
 
     def authorize_reviewed_evaluation(self, *, endpoint: str | None, stage: str | None, model: str | None):
         """Require an exact app-controlled review profile before raw-question egress."""
@@ -123,6 +188,35 @@ class PayloadBuilder:
             raise BIError(
                 "SENSITIVE_TEXT", "Question contains potentially sensitive content; redact it locally."
             )
+        if self.policy.mode == "interactive_agent":
+            if self.policy.dataset_class not in {"synthetic", "public"}:
+                raise BIError(
+                    "DATA_CLASS_DENIED",
+                    "Interactive agent only permits approved synthetic/public datasets.",
+                )
+            if not self.policy.allow_question:
+                raise BIError(
+                    "EVALUATION_NOT_APPROVED",
+                    "Question processing is disabled by the active policy.",
+                )
+            if stage not in self.policy.approved_stages:
+                raise BIError(
+                    "STAGE_DENIED",
+                    "Stage is not approved by the active policy.",
+                )
+            if endpoint is not None:
+                if not self.policy.external_llm_enabled:
+                    raise BIError("EGRESS_DENIED", "External LLM requests are disabled by policy.")
+                if endpoint != self.policy.approved_endpoint:
+                    raise BIError(
+                        "ENDPOINT_DENIED",
+                        "Provider endpoint is not approved by the active policy.",
+                    )
+                if not isinstance(model, str) or not model.strip() or len(model) > 100:
+                    raise BIError("MODEL_REQUIRED", "Choose an explicit API model before running.")
+            self.interactive_question_authorized = True
+            self._interactive_binding = (endpoint, stage, model)
+            return
         if self.policy.dataset_class != "synthetic":
             raise BIError(
                 "DATA_CLASS_DENIED",
@@ -298,16 +392,28 @@ class PayloadBuilder:
                 "Question contains potentially sensitive content; redact it locally.",
             )
         if self.policy.allow_question:
-            profile = self.reviewed_question_profile
-            if not self.reviewed_question_authorized or profile is None:
-                raise BIError(
-                    "EVALUATION_NOT_APPROVED",
-                    "Raw questions require an exact reviewed synthetic evaluation profile.",
+            if self.policy.mode == "interactive_agent":
+                if not self.interactive_question_authorized or self._interactive_binding is None:
+                    raise BIError(
+                        "EVALUATION_NOT_APPROVED",
+                        "Interactive question requires authorization before payload construction.",
+                    )
+                endpoint, stage, model = self._interactive_binding
+                # Recompute at the final serialization boundary to catch request/policy mutation.
+                self.authorize_reviewed_evaluation(
+                    endpoint=endpoint, stage=stage, model=model
                 )
-            # Recompute at the final serialization boundary to catch request/policy mutation.
-            self.authorize_reviewed_evaluation(
-                endpoint=profile.endpoint, stage=profile.stage, model=profile.model
-            )
+            else:
+                profile = self.reviewed_question_profile
+                if not self.reviewed_question_authorized or profile is None:
+                    raise BIError(
+                        "EVALUATION_NOT_APPROVED",
+                        "Raw questions require an exact reviewed synthetic evaluation profile.",
+                    )
+                # Recompute at the final serialization boundary to catch request/policy mutation.
+                self.authorize_reviewed_evaluation(
+                    endpoint=profile.endpoint, stage=profile.stage, model=profile.model
+                )
         payload = {
             "task": question,
             "metric": {
@@ -385,3 +491,35 @@ class PayloadBuilder:
                 "SENSITIVE_TEXT", "Potentially sensitive text was blocked at the outbound boundary."
             )
         return copy.deepcopy(payload)
+
+
+def build_interactive_policy(
+    dataset_hash: str,
+    contract: BusinessContract,
+    *,
+    live: bool = False,
+    approved_endpoint: str | None = None,
+    max_cost_usd: float = 0.50,
+    input_usd_per_million: float = 0.15,
+    output_usd_per_million: float = 0.60,
+    dataset_class: Literal["synthetic", "public"] = "synthetic",
+) -> DataPolicy:
+    """Build an opt-in interactive_agent policy; defaults to offline Replay (zero egress)."""
+    return DataPolicy(
+        policy_id="interactive-live" if live else "interactive-replay",
+        mode="interactive_agent",
+        external_llm_enabled=live,
+        dataset_class=dataset_class,
+        approved_dataset_hashes=[dataset_hash],
+        approved_endpoint=approved_endpoint if live else None,
+        approved_metrics=[metric.id for metric in contract.metrics],
+        approved_dimensions=list(contract.dimensions),
+        allow_question=True,
+        approved_stages=["analysis"],
+        max_tool_calls=12,
+        max_model_calls=16,
+        max_output_tokens=1200,
+        max_cost_usd=max_cost_usd if live else 0.0,
+        input_usd_per_million=input_usd_per_million if live else 0.0,
+        output_usd_per_million=output_usd_per_million if live else 0.0,
+    )
