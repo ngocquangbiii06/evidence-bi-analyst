@@ -19,7 +19,7 @@ Turn the CLI-only bounded BI agent into an interactive **FastAPI microservice + 
 |---|---|---|---|---|
 | W0 | — | `.venv` bootstrap (`py -3.12 -m venv .venv`, install `requirements.lock`, `fastapi>=0.115,<1`, `uvicorn>=0.30,<1`, editable `-e ".[dev,ui]"`) + baseline 440-test run | Orchestrator (`antigravity_2` / `gemini-pro-orchestrator` `thought_level: "high"`) | - [x] |
 | B1 | W0 | `pyproject.toml`, `src/bi_analyst/contracts.py`, `src/bi_analyst/security.py`, `src/bi_analyst/provider.py`, `src/bi_analyst/replay_fixtures.py`, `tests/test_interactive_agent.py` | Worker (`antigravity_2` / `gemini-4-neon` `thought_level: "xhigh"`) | - [x] |
-| B2 | B1 | `src/bi_analyst/api.py`, `tests/test_api.py` | Worker (`antigravity_antiquabi` / `gemini-4-neon` `thought_level: "xhigh"`) | - [ ] |
+| B2 | B1 | `src/bi_analyst/api.py`, `tests/test_api.py` | Worker (`antigravity_2` / `gemini-4-neon` `thought_level: "xhigh"`) | - [x] |
 | B3a | B1, B2 | `src/bi_analyst/ui.py`, `tests/test_ui.py` (`frontend-design` skill) | Worker (`antigravity_antigravityprooci` / `gemini-4-neon` `thought_level: "xhigh"`) | - [ ] |
 | B3b | B2 | `Dockerfile`, `compose.yaml`, `.env.example`, `README.md` + Docker smoke (`8030`/`8501`) | Worker (`claudeAgent` / `claude-sonnet-5-5` `effort: "high"`) | - [ ] |
 | B4 | B3a, B3b | Parallel Read-only review (`gpt-6.2-astra` `xhigh` + `claude-opus-5-5` `high`) -> max 2 fix rounds -> `docs/overnight-report.md` | Reviewers (`codex` / `gpt-6.2-astra` `xhigh` + `claudeAgent` / `claude-opus-5-5` `high`) | - [ ] |
@@ -40,10 +40,10 @@ Turn the CLI-only bounded BI agent into an interactive **FastAPI microservice + 
 5. Docker smoke test passes on `127.0.0.1:8030` and `127.0.0.1:8501`.
 
 ## Handoff
-- Branch / worktree / code HEAD: feat/innotech-interactive-agent / root checkout / B1 committed
-- Xong / đang dở (file:hàm): W0 & B1 complete (contracts.py, security.py:build_interactive_policy, replay_fixtures.py:ReplayAdapter, provider.py:OpenAICompatibleAdapter, tests/test_interactive_agent.py); launching B2 next
-- Lệnh check gần nhất + kết quả: ruff check . (0 errors); pytest tests/test_interactive_agent.py tests/test_agent_security.py (89 passed) + test_data/test_stages (39 passed)
-- Quyết định đã chốt / hướng đã fail: ori & quabi hit Neon quota -> switched to antigravity_2 (ultrababi) gemini-4-neon xhigh; FastAPI 8030, Streamlit 8501
+- Branch / worktree / code HEAD: feat/innotech-interactive-agent / root checkout / B2 committed
+- Xong / đang dở (file:hàm): W0, B1, B2 complete (api.py:create_app, /health, /v1/demo/runs, /v1/runs/{id}/ask, /v1/runs/{id}/trace, tests/test_api.py); launching parallel B3a + B3b next
+- Lệnh check gần nhất + kết quả: ruff check . (0 errors); pytest tests/test_api.py (16 passed)
+- Quyết định đã chốt / hướng đã fail: Using antigravity_2 / gemini-4-neon xhigh for B3a UI and claudeAgent / claude-sonnet-5-5 high for B3b Docker/Docs in parallel (disjoint Write Scopes)
 - Số vòng review & debug đã dùng: 0 review rounds, 1 debug round (W0 Windows MAX_PATH temp prefix)
-- Họ model đã viết code: Gemini (gemini-pro-orchestrator for W0, gemini-4-neon xhigh for B1)
-- Bước kế tiếp (chỉ 1): Execute B2 (src/bi_analyst/api.py, tests/test_api.py) on antigravity_2 / gemini-4-neon xhigh
+- Họ model đã viết code: Gemini (gemini-pro-orchestrator for W0, gemini-4-neon xhigh for B1 & B2)
+- Bước kế tiếp (chỉ 1): Execute parallel B3a (ui.py + test_ui.py) and B3b (Dockerfile + compose.yaml + .env.example + README.md + Docker smoke)
