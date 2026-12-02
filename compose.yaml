@@ -1,0 +1,36 @@
+services:
+  api:
+    build: .
+    ports:
+      - "127.0.0.1:8030:8000"
+    environment:
+      BI_ANALYST_RUNTIME: /tmp/bi_analyst_runtime
+      # Optional, used only by the opt-in live agent mode. Empty is the offline default.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      BI_ANALYST_LLM_MODEL: ${BI_ANALYST_LLM_MODEL:-}
+      BI_ANALYST_LLM_BASE_URL: ${BI_ANALYST_LLM_BASE_URL:-https://api.openai.com/v1}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  ui:
+    build: .
+    command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501", "--browser.gatherUsageStats", "false"]
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      - BI_ANALYST_RUNTIME=/tmp/bi_analyst_runtime
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s

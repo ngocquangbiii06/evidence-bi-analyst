@@ -555,3 +555,127 @@ def test_llm_controls_stay_unavailable_with_dummy_key_and_semantic_stage(
     analysis_mode.set_value("Phân tích cục bộ bằng Python").run()
     assert not _button(app, "Chạy phân tích").disabled
     assert "report" not in app.session_state
+
+
+def _all_markdown_text(app) -> str:
+    return "\n".join(item.value for item in app.markdown)
+
+
+def test_interactive_agent_replay_full_breakdown_renders_trace_and_keeps_tab1_isolated(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("BI_ANALYST_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("BI_ANALYST_POLICY", raising=False)
+    app = AppTest.from_file(APP, default_timeout=45).run()
+    assert not app.exception
+    assert list((tmp_path / "runtime").rglob("validated_analysis.json")) == []
+    assert list((tmp_path / "runtime").rglob("data_policy.json")) == []
+
+    app.button(key="agent_launch_btn").click().run()
+    assert not app.exception
+    assert "run_id" not in app.session_state
+    assert "report" not in app.session_state
+    assert len(app.metric) == 0
+
+    artifact = app.session_state["agent_artifact"]
+    assert artifact["sufficiency_status"] == "completed"
+    assert artifact["goal_disposition"] == "supported_descriptive"
+    assert len(artifact["accepted_finding_ids"]) >= 1
+    assert any(eid.startswith("EV_") for eid in artifact["root_evidence_ids"])
+
+    rendered = _all_markdown_text(app)
+    assert "COMPLETED" in rendered
+    assert "compare_periods" in rendered
+    assert "breakdown_change" in rendered
+    assert artifact["root_evidence_ids"][0] in rendered
+    assert artifact["accepted_finding_ids"][0] in rendered
+    assert "numerical: passed" in rendered
+    assert "evidence_linkage: passed" in rendered
+    assert "scope: passed" in rendered
+    assert "interpretation: passed" in rendered
+
+
+def test_interactive_agent_replay_hypothesis_revision_displays_h1_to_h2_ledger(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("BI_ANALYST_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("BI_ANALYST_POLICY", raising=False)
+    app = AppTest.from_file(APP, default_timeout=45).run()
+    assert not app.exception
+
+    app.selectbox(key="agent_replay_scenario").select("hypothesis_revision").run()
+    assert not app.exception
+    assert "North" in app.text_area(key="agent_question").value
+
+    app.button(key="agent_launch_btn").click().run()
+    assert not app.exception
+    assert len(app.metric) == 0
+
+    predictions = {
+        item["prediction_id"]: item for item in app.session_state["agent_state"]["predictions"]
+    }
+    assert predictions["H1"]["status"] == "contradicted"
+    assert predictions["H1"]["label_token"] == "v0"
+    assert predictions["H2"]["status"] == "supported_by_observation"
+    assert predictions["H2"]["supersedes"] == "H1"
+    assert predictions["H2"]["label_token"] == "v1"
+
+    rendered = _all_markdown_text(app)
+    assert "H1" in rendered
+    assert "contradicted" in rendered
+    assert "H2" in rendered
+    assert "supported_by_observation" in rendered
+    assert "supersedes H1" in rendered
+    assert "COMPLETED" in rendered
+
+
+def test_interactive_agent_replay_causal_abstention_blocks_root_findings(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("BI_ANALYST_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("BI_ANALYST_POLICY", raising=False)
+    app = AppTest.from_file(APP, default_timeout=45).run()
+    assert not app.exception
+
+    app.selectbox(key="agent_replay_scenario").select("causal_abstention").run()
+    assert not app.exception
+    synced_question = app.text_area(key="agent_question").value
+    assert "Why" in synced_question
+    assert "tại sao" in synced_question
+
+    app.button(key="agent_launch_btn").click().run()
+    assert not app.exception
+    assert len(app.metric) == 0
+
+    artifact = app.session_state["agent_artifact"]
+    assert artifact["sufficiency_status"] == "abstained"
+    assert artifact["goal_disposition"] == "unsupported_causal"
+    assert artifact["accepted_finding_ids"] == []
+    assert len(artifact["rejected_finding_ids"]) >= 1
+
+    rendered = _all_markdown_text(app)
+    assert "ABSTAINED" in rendered
+    assert "unsupported_causal" in rendered
+    assert "CAUSAL_GOAL_OUTSIDE_SCOPE" in rendered
+    assert "accepted_finding_ids = []" in rendered
+
+
+def test_interactive_agent_blocks_pii_without_echoing_sensitive_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("BI_ANALYST_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("BI_ANALYST_POLICY", raising=False)
+    app = AppTest.from_file(APP, default_timeout=45).run()
+    assert not app.exception
+
+    sensitive_value = "leak@example.test"
+    app.text_area(key="agent_question").set_value(f"Send report to {sensitive_value}").run()
+    app.button(key="agent_launch_btn").click().run()
+    assert not app.exception
+    assert "agent_artifact" not in app.session_state
+    assert any("SENSITIVE_TEXT" in item.value for item in app.error)
+
+    for collection in (app.error, app.markdown, app.warning, app.info, app.caption, app.text):
+        for element in collection:
+            assert sensitive_value not in element.value
+
+    runtime_files = [p for p in (tmp_path / "runtime").rglob("*") if p.is_file()]
+    assert runtime_files == []

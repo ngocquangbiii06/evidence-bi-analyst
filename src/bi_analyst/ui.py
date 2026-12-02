@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import html
 import io
 import json
 import os
+import re
 import uuid
 import zipfile
 from datetime import date
@@ -25,8 +28,12 @@ from .contracts import (
     Period,
     ValidatedAnalysisArtifact,
 )
-from .data import duplicate_counts, load_csv_bytes
+from .data import duplicate_counts, load_csv_bytes, read_csv_bytes
 from .errors import BIError
+from .provider import OpenAICompatibleAdapter, _validate_https_base_url
+from .replay_fixtures import REPLAY_SCENARIOS, ReplayAdapter
+from .runtime import AgentRunner
+from .security import FORBIDDEN_TEXT, build_interactive_policy
 from .semantics import propose_semantics
 from .store import RunStore, cleanup_expired_sessions
 from .workflow import analyze_deterministic, ingest_run
@@ -718,21 +725,1254 @@ def show_report(report, artifact_payload: object = None):
         )
 
 
-def main():
-    st.set_page_config(page_title="Evidence BI Analyst", page_icon="📊", layout="wide")
-    st.title("Evidence BI Analyst")
-    st.caption("Phân tích có bằng chứng · Xác nhận định nghĩa dữ liệu · Xuất Power BI")
-    if "owner" not in st.session_state:
-        st.session_state.owner = uuid.uuid4().hex
-    store = RunStore(owner=st.session_state.owner)
-    cleanup_expired_sessions(store.root)
-    st.sidebar.header("Môi trường")
-    st.sidebar.success("Ứng dụng local · 127.0.0.1")
-    running = "job" in st.session_state and not st.session_state.job.done()
-    st.sidebar.caption(
-        "Dữ liệu doanh nghiệp thật mặc định không được gửi cloud. File export có thể chứa dữ liệu của phiên."
+_AGENT_MODE_REPLAY = "Replay (Offline · Zero API Key)"
+_AGENT_MODE_LIVE = "Live (OpenAI / Groq / Gemini Compatible API)"
+_ENV_VAR_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_VALID_AGENT_TOOLS = frozenset({"aggregate_metric", "compare_periods", "breakdown_change"})
+_REJECTION_EVENTS = frozenset(
+    {"finish_rejected", "action_rejected", "prediction_rejected", "invalid_action", "retry"}
+)
+
+_REPLAY_SCENARIO_MAP = {item["id"]: item for item in REPLAY_SCENARIOS}
+_AGENT_PRESET_OPTIONS = ["full_breakdown", "hypothesis_revision", "causal_abstention", "custom"]
+_AGENT_PRESET_LABELS = {
+    "full_breakdown": "Full Revenue Breakdown (Completed)",
+    "hypothesis_revision": "Contradicted Hypothesis Revision (H1 -> H2)",
+    "causal_abstention": "Causal Abstention (Why / Tại sao)",
+    "custom": "Custom Question (Auto-routed)",
+}
+_AGENT_DEFAULT_QUESTIONS = {
+    "full_breakdown": _REPLAY_SCENARIO_MAP["full_breakdown"]["question"],
+    "hypothesis_revision": _REPLAY_SCENARIO_MAP["hypothesis_revision"]["question"],
+    "causal_abstention": _REPLAY_SCENARIO_MAP["causal_abstention"]["question"],
+    "custom": "What changed in revenue between January and February across Region and Product?",
+}
+
+_AGENT_TAB_CSS = """
+<style>
+.bi-agent-hero {
+    border-left: 3px solid #0F766E;
+    padding: 0.25rem 0 0.25rem 1rem;
+    margin: 0.25rem 0 1rem 0;
+    font-family: "Plus Jakarta Sans", "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+.bi-agent-hero-title {
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    margin: 0 0 0.35rem 0;
+}
+.bi-agent-hero-desc {
+    font-size: 0.94rem;
+    line-height: 1.5;
+    max-width: 74ch;
+    opacity: 0.86;
+    margin: 0 0 0.75rem 0;
+}
+.bi-agent-guardrails {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+}
+.bi-agent-guardrail-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.24rem 0.62rem;
+    border: 1px solid rgba(15, 118, 110, 0.34);
+    background: rgba(15, 118, 110, 0.08);
+    border-radius: 4px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    line-height: 1.3;
+}
+.bi-agent-policy-notice {
+    border: 1px solid rgba(180, 83, 9, 0.38);
+    border-left: 4px solid #B45309;
+    background: rgba(180, 83, 9, 0.07);
+    border-radius: 5px;
+    padding: 0.7rem 0.9rem;
+    margin: 0.4rem 0 0.8rem 0;
+    font-size: 0.86rem;
+    line-height: 1.5;
+}
+.bi-agent-section-head {
+    font-size: 1.08rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    margin: 1.35rem 0 0.45rem 0;
+    padding-bottom: 0.3rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.32);
+    font-family: "Plus Jakarta Sans", "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+.bi-agent-telemetry-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+    gap: 0.55rem;
+    margin: 0.6rem 0 0.5rem 0;
+}
+.bi-agent-telemetry-cell {
+    border: 1px solid rgba(148, 163, 184, 0.32);
+    background: rgba(148, 163, 184, 0.05);
+    border-radius: 5px;
+    padding: 0.55rem 0.7rem;
+}
+.bi-agent-telemetry-label {
+    font-size: 0.75rem;
+    opacity: 0.74;
+    margin-bottom: 0.22rem;
+    line-height: 1.2;
+}
+.bi-agent-telemetry-value {
+    font-family: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.92rem;
+    font-weight: 600;
+    line-height: 1.3;
+    word-break: break-word;
+}
+.bi-agent-meta-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.85rem;
+    font-size: 0.8rem;
+    opacity: 0.8;
+    margin: 0.25rem 0 0.8rem 0;
+    font-family: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.bi-agent-status-badge {
+    display: inline-block;
+    padding: 0.14rem 0.48rem;
+    border-radius: 4px;
+    font-family: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 0.82rem;
+    font-weight: 700;
+}
+.bi-tone-teal {
+    color: #0F766E;
+    border: 1px solid rgba(15, 118, 110, 0.42);
+    background: rgba(15, 118, 110, 0.1);
+}
+.bi-tone-amber {
+    color: #B45309;
+    border: 1px solid rgba(180, 83, 9, 0.42);
+    background: rgba(180, 83, 9, 0.1);
+}
+.bi-tone-cobalt {
+    color: #1D4ED8;
+    border: 1px solid rgba(29, 78, 216, 0.42);
+    background: rgba(29, 78, 216, 0.1);
+}
+.bi-tone-crimson {
+    color: #B91C1C;
+    border: 1px solid rgba(185, 28, 28, 0.42);
+    background: rgba(185, 28, 28, 0.1);
+}
+.bi-tone-slate {
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    background: rgba(148, 163, 184, 0.12);
+}
+.bi-agent-stage-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    margin: 0.2rem 0 0.85rem 0;
+    font-size: 0.78rem;
+}
+.bi-agent-stage-node {
+    padding: 0.18rem 0.5rem;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.06);
+    font-weight: 500;
+}
+.bi-agent-stage-sep {
+    opacity: 0.55;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+}
+.bi-agent-timeline {
+    border-left: 2px solid rgba(148, 163, 184, 0.35);
+    margin-left: 0.45rem;
+    padding-left: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+.bi-agent-step {
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-left-width: 3px;
+    border-radius: 5px;
+    padding: 0.65rem 0.85rem;
+    background: rgba(148, 163, 184, 0.04);
+}
+.bi-agent-step.accent-teal { border-left-color: #0F766E; }
+.bi-agent-step.accent-cobalt { border-left-color: #1D4ED8; }
+.bi-agent-step.accent-amber { border-left-color: #B45309; }
+.bi-agent-step.accent-crimson { border-left-color: #B91C1C; }
+.bi-agent-step.accent-slate { border-left-color: #64748B; }
+.bi-agent-step-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.35rem;
+}
+.bi-agent-step-num {
+    font-family: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.78rem;
+    font-weight: 700;
+    opacity: 0.72;
+    min-width: 1.6rem;
+}
+.bi-agent-chip {
+    display: inline-block;
+    padding: 0.12rem 0.45rem;
+    border-radius: 4px;
+    font-family: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.35;
+}
+.bi-agent-step-reason {
+    font-size: 0.88rem;
+    line-height: 1.48;
+    max-width: 78ch;
+    margin: 0.15rem 0 0 0;
+}
+.bi-agent-step-hyp {
+    margin: 0.35rem 0 0.1rem 0;
+    padding: 0.35rem 0.6rem;
+    border-left: 2px solid rgba(29, 78, 216, 0.45);
+    background: rgba(29, 78, 216, 0.05);
+    font-size: 0.84rem;
+    line-height: 1.45;
+    max-width: 76ch;
+}
+.bi-agent-chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-top: 0.4rem;
+}
+.bi-agent-ledger-banner {
+    border: 1px solid rgba(15, 118, 110, 0.35);
+    border-left: 4px solid #0F766E;
+    background: rgba(15, 118, 110, 0.06);
+    border-radius: 5px;
+    padding: 0.6rem 0.85rem;
+    margin: 0.35rem 0 0.65rem 0;
+    font-size: 0.86rem;
+    line-height: 1.45;
+}
+.bi-agent-ledger-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 0.65rem;
+    margin: 0.4rem 0 0.5rem 0;
+}
+.bi-agent-ledger-card {
+    border: 1px solid rgba(148, 163, 184, 0.32);
+    border-top-width: 3px;
+    border-radius: 5px;
+    padding: 0.7rem 0.85rem;
+    background: rgba(148, 163, 184, 0.04);
+}
+.bi-agent-ledger-card.accent-amber { border-top-color: #B45309; }
+.bi-agent-ledger-card.accent-teal { border-top-color: #0F766E; }
+.bi-agent-ledger-card.accent-cobalt { border-top-color: #1D4ED8; }
+.bi-agent-ledger-card.accent-slate { border-top-color: #64748B; }
+.bi-agent-kv {
+    display: grid;
+    grid-template-columns: 118px 1fr;
+    gap: 0.25rem 0.5rem;
+    font-size: 0.82rem;
+    margin-top: 0.45rem;
+}
+.bi-agent-kv-key { opacity: 0.72; }
+.bi-agent-kv-val {
+    font-family: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    word-break: break-word;
+}
+.bi-agent-abstain {
+    border: 1px solid rgba(180, 83, 9, 0.42);
+    border-left: 4px solid #B45309;
+    background: rgba(180, 83, 9, 0.08);
+    border-radius: 5px;
+    padding: 0.85rem 1rem;
+    margin: 0.45rem 0 0.8rem 0;
+}
+.bi-agent-abstain-title {
+    font-size: 0.98rem;
+    font-weight: 700;
+    margin: 0 0 0.35rem 0;
+}
+.bi-agent-abstain-body {
+    font-size: 0.88rem;
+    line-height: 1.5;
+    max-width: 78ch;
+    margin: 0 0 0.5rem 0;
+}
+.bi-agent-finding {
+    border: 1px solid rgba(148, 163, 184, 0.32);
+    border-left: 3px solid #0F766E;
+    border-radius: 5px;
+    padding: 0.72rem 0.9rem;
+    margin-bottom: 0.6rem;
+    background: rgba(148, 163, 184, 0.04);
+}
+.bi-agent-finding.rejected {
+    border-left-color: #B45309;
+}
+.bi-agent-finding-text {
+    font-size: 0.92rem;
+    line-height: 1.5;
+    max-width: 78ch;
+    margin: 0.35rem 0;
+}
+.bi-agent-finding-scope {
+    font-size: 0.79rem;
+    opacity: 0.76;
+    line-height: 1.4;
+    margin-top: 0.35rem;
+}
+.bi-agent-empty {
+    border: 1px dashed rgba(148, 163, 184, 0.45);
+    border-radius: 5px;
+    padding: 1rem 1.1rem;
+    margin-top: 0.75rem;
+    font-size: 0.88rem;
+    line-height: 1.5;
+    opacity: 0.86;
+}
+</style>
+"""
+
+
+def _safe_ui_text(value: object, *, fallback: str = "[redacted]") -> str:
+    text = str(value) if value is not None else ""
+    if text and FORBIDDEN_TEXT.search(text):
+        return fallback
+    return text
+
+
+def _html_safe(value: object, *, fallback: str = "[redacted]") -> str:
+    return html.escape(_safe_ui_text(value, fallback=fallback), quote=True)
+
+
+def _sync_agent_preset_question() -> None:
+    preset = st.session_state.get("agent_replay_scenario", "full_breakdown")
+    if preset != st.session_state.get("agent_last_preset"):
+        st.session_state["agent_last_preset"] = preset
+        if preset != "custom" and preset in _AGENT_DEFAULT_QUESTIONS:
+            st.session_state["agent_question"] = _AGENT_DEFAULT_QUESTIONS[preset]
+
+
+def _clear_agent_run_state() -> None:
+    for key in (
+        "agent_run_id",
+        "agent_artifact",
+        "agent_state",
+        "agent_report",
+        "agent_mode_label",
+    ):
+        st.session_state.pop(key, None)
+
+
+def _status_tone_class(status: str | None) -> str:
+    if status == "COMPLETED":
+        return "bi-tone-teal"
+    if status in {"ABSTAINED", "PARTIAL"}:
+        return "bi-tone-amber"
+    if status == "NEEDS_INPUT":
+        return "bi-tone-cobalt"
+    if status in {"FAILED", "CANCELLED", "EXPIRED"}:
+        return "bi-tone-crimson"
+    return "bi-tone-slate"
+
+
+def _prediction_tone(status: str | None) -> tuple[str, str]:
+    if status == "supported_by_observation":
+        return "bi-tone-teal", "accent-teal"
+    if status == "contradicted":
+        return "bi-tone-amber", "accent-amber"
+    if status == "proposed":
+        return "bi-tone-cobalt", "accent-cobalt"
+    return "bi-tone-slate", "accent-slate"
+
+
+def _gate_tone_class(state: str) -> str:
+    if state == "passed":
+        return "bi-tone-teal"
+    if state == "failed":
+        return "bi-tone-amber"
+    return "bi-tone-slate"
+
+
+def _build_agent_trace_steps(
+    artifact: ValidatedAnalysisArtifact,
+    agent_state: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Build ordered step-by-step audit cards combining runtime trace, predictions, and validator outcome."""
+    findings_by_evidence: dict[str, list[str]] = {}
+    for record in artifact.findings:
+        findings_by_evidence.setdefault(record.candidate.evidence_id, []).append(
+            record.candidate.finding_id
+        )
+
+    def _findings_for(eids: list[str]) -> list[str]:
+        collected: list[str] = []
+        for eid in eids:
+            collected.extend(findings_by_evidence.get(eid, []))
+        return list(dict.fromkeys(collected))
+
+    predictions_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(agent_state, dict) and isinstance(agent_state.get("predictions"), list):
+        for item in agent_state["predictions"]:
+            if isinstance(item, dict) and isinstance(item.get("prediction_id"), str):
+                predictions_by_id[item["prediction_id"]] = item
+
+    steps: list[dict[str, Any]] = []
+    raw_trace = agent_state.get("trace") if isinstance(agent_state, dict) else None
+    if isinstance(raw_trace, list) and raw_trace:
+        for entry in raw_trace:
+            if not isinstance(entry, dict):
+                continue
+            raw_event = str(entry.get("event") or "unknown")
+            event = "rejection" if raw_event in _REJECTION_EVENTS else raw_event
+            raw_tool = entry.get("tool")
+            tool = raw_tool if raw_tool in _VALID_AGENT_TOOLS else None
+
+            raw_single_eid = entry.get("evidence_id")
+            if isinstance(raw_single_eid, str) and raw_single_eid in artifact.evidence_registry:
+                evidence_ids = [raw_single_eid]
+            else:
+                evidence_ids = [
+                    eid
+                    for eid in (entry.get("evidence_ids") or [])
+                    if isinstance(eid, str) and eid in artifact.evidence_registry
+                ]
+
+            prediction_id = (
+                entry.get("prediction_id")
+                if isinstance(entry.get("prediction_id"), str)
+                else None
+            )
+            supersedes = (
+                entry.get("supersedes")
+                if isinstance(entry.get("supersedes"), str)
+                else (
+                    predictions_by_id[prediction_id].get("supersedes")
+                    if prediction_id in predictions_by_id
+                    else None
+                )
+            )
+            prediction_status: str | None = None
+            if event == "prediction_checked" and isinstance(entry.get("status"), str):
+                prediction_status = entry["status"]
+            elif event == "prediction_proposed":
+                prediction_status = "proposed"
+
+            raw_reason = entry.get("reason")
+            reason = (
+                _safe_ui_text(raw_reason)
+                if isinstance(raw_reason, str) and raw_reason.strip()
+                else None
+            )
+            if reason is None:
+                if event == "ask" and artifact.clarification_request:
+                    reason = _safe_ui_text(artifact.clarification_request)
+                elif isinstance(entry.get("code"), str):
+                    reason = f"{raw_event}: {_safe_ui_text(entry['code'])}"
+                elif event == "prediction_proposed" and prediction_id:
+                    reason = (
+                        f"Revised prediction {prediction_id} superseding {supersedes}."
+                        if supersedes
+                        else f"Proposed prediction {prediction_id}."
+                    )
+                elif event == "prediction_checked" and prediction_id:
+                    reason = f"Checked prediction {prediction_id}: {prediction_status}."
+                elif event == "tool_completed" and tool:
+                    dimension = None
+                    if evidence_ids:
+                        dimension = (
+                            artifact.evidence_registry.get(evidence_ids[0], {})
+                            .get("scope", {})
+                            .get("dimension")
+                        )
+                    reason = (
+                        f"Completed {tool} ({dimension}) and recorded immutable evidence."
+                        if dimension
+                        else f"Completed {tool} and recorded immutable evidence."
+                    )
+                elif event == "finish":
+                    reason = "Finished bounded investigation with cited root evidence."
+
+            raw_hyp = entry.get("hypothesis")
+            hypothesis = (
+                _safe_ui_text(raw_hyp) if isinstance(raw_hyp, str) and raw_hyp.strip() else None
+            )
+            steps.append(
+                {
+                    "step_index": len(steps) + 1,
+                    "event": event,
+                    "raw_event": raw_event,
+                    "tool": tool,
+                    "reason": reason,
+                    "hypothesis": hypothesis,
+                    "prediction_id": prediction_id,
+                    "prediction_status": prediction_status,
+                    "supersedes": supersedes,
+                    "evidence_ids": evidence_ids,
+                    "finding_ids": _findings_for(evidence_ids),
+                }
+            )
+    else:
+        for trace_event in artifact.investigation_trace:
+            steps.append(
+                {
+                    "step_index": len(steps) + 1,
+                    "event": trace_event.kind,
+                    "raw_event": trace_event.kind,
+                    "tool": trace_event.tool,
+                    "reason": f"Recorded {trace_event.kind} trace event.",
+                    "hypothesis": None,
+                    "prediction_id": None,
+                    "prediction_status": None,
+                    "supersedes": None,
+                    "evidence_ids": list(trace_event.evidence_ids),
+                    "finding_ids": list(trace_event.finding_ids),
+                }
+            )
+
+    status = _artifact_status(artifact) or "UNKNOWN"
+    accepted_count = len(artifact.accepted_finding_ids)
+    rejected_count = len(artifact.rejected_finding_ids)
+    if artifact.goal_disposition == "unsupported_causal":
+        verdict_reason = (
+            f"4-gate finding_validation.py -> {status} ({artifact.goal_disposition}): "
+            f"0 accepted root findings, {rejected_count} blocked by CAUSAL_GOAL_OUTSIDE_SCOPE."
+        )
+    elif status == "ABSTAINED":
+        verdict_reason = (
+            f"4-gate finding_validation.py -> {status} ({artifact.goal_disposition}): "
+            f"0 accepted root findings because evidence was insufficient to fulfill root obligations."
+        )
+    elif artifact.execution_status != "succeeded":
+        error_codes = ", ".join(err.code for err in artifact.errors) or artifact.execution_status
+        verdict_reason = f"Execution ended with {status} ({error_codes}); 0 accepted findings."
+    else:
+        verdict_reason = (
+            f"4-gate finding_validation.py -> {status} ({artifact.goal_disposition}): "
+            f"{accepted_count} accepted, {rejected_count} rejected across numerical, "
+            "evidence_linkage, scope, and interpretation gates."
+        )
+    steps.append(
+        {
+            "step_index": len(steps) + 1,
+            "event": "claim_validation",
+            "raw_event": "claim_validation",
+            "tool": None,
+            "reason": verdict_reason,
+            "hypothesis": None,
+            "prediction_id": None,
+            "prediction_status": status,
+            "supersedes": None,
+            "evidence_ids": list(artifact.root_evidence_ids),
+            "finding_ids": list(artifact.accepted_finding_ids),
+        }
     )
-    source = st.sidebar.radio("Nguồn dữ liệu", ["Dữ liệu sales giả lập", "Upload CSV"])
+    return steps
+
+
+def _render_agent_header() -> None:
+    st.markdown(_AGENT_TAB_CSS, unsafe_allow_html=True)
+    guardrails = [
+        "3 Deterministic Read-Only Tools",
+        "Opaque v0, v1... Egress",
+        "4-Gate finding_validation.py",
+        "EN / VI Causal Abstention",
+    ]
+    pills = "".join(
+        f'<span class="bi-agent-guardrail-pill">{_html_safe(item)}</span>' for item in guardrails
+    )
+    st.markdown(
+        f"""
+        <div class="bi-agent-hero">
+            <div class="bi-agent-hero-title">Interactive AI Agent</div>
+            <p class="bi-agent-hero-desc">
+                Trình điều tra BI giới hạn bước với hai chế độ: <strong>Replay</strong> chạy kịch bản
+                tất định offline không cần API key, hoặc <strong>Live</strong> gọi model tương thích
+                OpenAI / Groq / Gemini trên token ẩn danh. Mọi con số chỉ được tính bằng Python cục bộ
+                và đi qua 4 cổng kiểm định độc lập trước khi xuất bản.
+            </p>
+            <div class="bi-agent-guardrails">{pills}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_agent_telemetry(
+    artifact: ValidatedAnalysisArtifact,
+    *,
+    run_id: str,
+    mode_label: str,
+) -> None:
+    status = _artifact_status(artifact) or "UNKNOWN"
+    usage = artifact.usage
+    sufficiency = artifact.sufficiency_status or "N/A"
+    model_calls = str(usage.model_calls) if usage.model_calls is not None else "0"
+    tool_calls = str(usage.tool_calls) if usage.tool_calls is not None else "0"
+    if usage.input_tokens is not None or usage.output_tokens is not None:
+        tokens_text = f"{usage.input_tokens or 0:,} / {usage.output_tokens or 0:,}"
+    else:
+        tokens_text = "0 / 0"
+    cost_text = f"${usage.cost_usd:.4f}" if usage.cost_usd is not None else "$0.0000"
+    elapsed_text = f"{usage.elapsed_seconds:.2f}s" if usage.elapsed_seconds is not None else "N/A"
+    status_badge = (
+        f'<span class="bi-agent-status-badge {_status_tone_class(status)}">'
+        f"{_html_safe(status)}</span>"
+    )
+    cells = [
+        ("Verdict", status_badge, True),
+        ("Sufficiency", sufficiency, False),
+        ("Goal Disposition", artifact.goal_disposition, False),
+        ("Model Calls", model_calls, False),
+        ("Tool Calls", tool_calls, False),
+        ("Input / Output Tokens", tokens_text, False),
+        ("Cost USD", cost_text, False),
+        ("Elapsed", elapsed_text, False),
+    ]
+    cells_html = "".join(
+        (
+            '<div class="bi-agent-telemetry-cell">'
+            f'<div class="bi-agent-telemetry-label">{_html_safe(label)}</div>'
+            f'<div class="bi-agent-telemetry-value">{value if is_html else _html_safe(value)}</div>'
+            "</div>"
+        )
+        for label, value, is_html in cells
+    )
+    st.markdown('<div class="bi-agent-section-head">Tổng quan lượt chạy</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="bi-agent-telemetry-grid">{cells_html}</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="bi-agent-meta-bar">'
+        f"<span>Mode: {_html_safe(mode_label)}</span>"
+        f"<span>Run: {_html_safe(run_id[:12])}</span>"
+        f"<span>Artifact SHA: {_html_safe(artifact.content_fingerprint[:12])}</span>"
+        f"<span>Period: {_html_safe(_period_label(artifact.root_request.previous))} -&gt; "
+        f"{_html_safe(_period_label(artifact.root_request.current))}</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_agent_timeline(
+    steps: list[dict[str, Any]],
+    artifact: ValidatedAnalysisArtifact,
+) -> None:
+    st.markdown(
+        '<div class="bi-agent-section-head">Biên bản thực thi theo từng bước (Pipeline Trace)</div>',
+        unsafe_allow_html=True,
+    )
+    stages = [
+        "Hypothesis",
+        "Tool Call",
+        "Evidence EV_...",
+        "Prediction Check / Revision",
+        "Claim Validator",
+        "Final Verdict / Abstention",
+    ]
+    stage_html = '<span class="bi-agent-stage-sep">&gt;</span>'.join(
+        f'<span class="bi-agent-stage-node">{_html_safe(stage)}</span>' for stage in stages
+    )
+    st.markdown(f'<div class="bi-agent-stage-strip">{stage_html}</div>', unsafe_allow_html=True)
+
+    run_status = _artifact_status(artifact)
+    cards: list[str] = []
+    for step in steps:
+        event = str(step["event"])
+        pred_status = step.get("prediction_status")
+        if event == "tool_requested":
+            accent, event_tone = "accent-cobalt", "bi-tone-cobalt"
+        elif event == "tool_completed":
+            accent, event_tone = "accent-teal", "bi-tone-teal"
+        elif event == "prediction_proposed":
+            accent, event_tone = "accent-cobalt", "bi-tone-cobalt"
+        elif event == "prediction_checked":
+            event_tone, accent = _prediction_tone(pred_status)
+        elif event == "finish":
+            if run_status == "ABSTAINED":
+                accent, event_tone = "accent-amber", "bi-tone-amber"
+            else:
+                accent, event_tone = "accent-teal", "bi-tone-teal"
+        elif event == "rejection":
+            accent, event_tone = "accent-crimson", "bi-tone-crimson"
+        elif event == "claim_validation":
+            if run_status == "COMPLETED":
+                accent, event_tone = "accent-teal", "bi-tone-teal"
+            elif run_status in {"ABSTAINED", "PARTIAL"}:
+                accent, event_tone = "accent-amber", "bi-tone-amber"
+            elif run_status in {"FAILED", "CANCELLED", "EXPIRED"}:
+                accent, event_tone = "accent-crimson", "bi-tone-crimson"
+            else:
+                accent, event_tone = "accent-slate", "bi-tone-slate"
+        else:
+            accent, event_tone = "accent-slate", "bi-tone-slate"
+
+        badges = [
+            f'<span class="bi-agent-step-num">{step["step_index"]:02d}</span>',
+            f'<span class="bi-agent-chip {event_tone}">{_html_safe(event)}</span>',
+        ]
+        if step.get("tool"):
+            badges.append(
+                f'<span class="bi-agent-chip bi-tone-slate">{_html_safe(step["tool"])}</span>'
+            )
+        if step.get("prediction_id"):
+            badges.append(
+                f'<span class="bi-agent-chip bi-tone-cobalt">{_html_safe(step["prediction_id"])}</span>'
+            )
+        if step.get("supersedes"):
+            badges.append(
+                f'<span class="bi-agent-chip bi-tone-amber">'
+                f'supersedes {_html_safe(step["supersedes"])}</span>'
+            )
+        if pred_status and event in {"prediction_checked", "claim_validation"}:
+            status_cls = (
+                _status_tone_class(pred_status)
+                if event == "claim_validation"
+                else _prediction_tone(pred_status)[0]
+            )
+            badges.append(
+                f'<span class="bi-agent-chip {status_cls}">{_html_safe(pred_status)}</span>'
+            )
+
+        body_parts: list[str] = []
+        if step.get("hypothesis"):
+            body_parts.append(
+                f'<div class="bi-agent-step-hyp"><strong>Hypothesis:</strong> '
+                f'{_html_safe(step["hypothesis"])}</div>'
+            )
+        if step.get("reason"):
+            body_parts.append(
+                f'<p class="bi-agent-step-reason">{_html_safe(step["reason"])}</p>'
+            )
+
+        chips: list[str] = [
+            f'<span class="bi-agent-chip bi-tone-teal">{_html_safe(eid)}</span>'
+            for eid in step.get("evidence_ids", [])
+        ]
+        chips.extend(
+            f'<span class="bi-agent-chip bi-tone-slate">{_html_safe(fid)}</span>'
+            for fid in step.get("finding_ids", [])
+        )
+        if chips:
+            body_parts.append(f'<div class="bi-agent-chip-row">{"".join(chips)}</div>')
+
+        cards.append(
+            f'<div class="bi-agent-step {accent}">'
+            f'<div class="bi-agent-step-head">{"".join(badges)}</div>'
+            f'{"".join(body_parts)}'
+            "</div>"
+        )
+    st.markdown(f'<div class="bi-agent-timeline">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+def _render_hypothesis_ledger(predictions: list[dict[str, Any]]) -> None:
+    if not predictions:
+        return
+    st.markdown(
+        '<div class="bi-agent-section-head">Sổ theo dõi &amp; tự hiệu chỉnh giả thuyết (Hypothesis Ledger)</div>',
+        unsafe_allow_html=True,
+    )
+    by_id = {
+        str(item.get("prediction_id")): item
+        for item in predictions
+        if isinstance(item, dict) and item.get("prediction_id")
+    }
+    revisions = [item for item in predictions if isinstance(item, dict) and item.get("supersedes")]
+    for rev in revisions:
+        old_id = str(rev["supersedes"])
+        new_id = str(rev.get("prediction_id") or "")
+        old_item = by_id.get(old_id, {})
+        old_token = old_item.get("label_token", "?")
+        old_status = old_item.get("status", "unknown")
+        new_token = rev.get("label_token", "?")
+        new_status = rev.get("status", "unknown")
+        st.markdown(
+            '<div class="bi-agent-ledger-banner">'
+            f"<strong>Self-Correction Chain:</strong> "
+            f'<code>{_html_safe(old_id)}</code> (<code>{_html_safe(old_token)}</code> · '
+            f'<code>{_html_safe(old_status)}</code>) -&gt; '
+            f'<code>{_html_safe(new_id)}</code> (<code>{_html_safe(new_token)}</code> · '
+            f'<code>{_html_safe(new_status)}</code>, <code>supersedes {_html_safe(old_id)}</code>)'
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+    cards: list[str] = []
+    for item in predictions:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("prediction_id") or "H?")
+        status = str(item.get("status") or "proposed")
+        tone_cls, accent_cls = _prediction_tone(status)
+        supersedes = item.get("supersedes")
+        ev_chips = "".join(
+            f'<span class="bi-agent-chip bi-tone-teal">{_html_safe(eid)}</span>'
+            for eid in (item.get("evidence_ids") or [])
+        ) or '<span class="bi-agent-chip bi-tone-slate">Chưa đối chiếu</span>'
+        supersedes_badge = (
+            f'<span class="bi-agent-chip bi-tone-amber">supersedes {_html_safe(supersedes)}</span>'
+            if supersedes
+            else ""
+        )
+        cards.append(
+            f'<div class="bi-agent-ledger-card {accent_cls}">'
+            '<div class="bi-agent-step-head">'
+            f'<span class="bi-agent-chip bi-tone-cobalt">{_html_safe(pid)}</span>'
+            f'<span class="bi-agent-chip {tone_cls}">{_html_safe(status)}</span>'
+            f"{supersedes_badge}"
+            "</div>"
+            '<div class="bi-agent-kv">'
+            f'<div class="bi-agent-kv-key">Dimension</div><div class="bi-agent-kv-val">{_html_safe(item.get("dimension"))}</div>'
+            f'<div class="bi-agent-kv-key">Opaque Token</div><div class="bi-agent-kv-val">{_html_safe(item.get("label_token"))}</div>'
+            f'<div class="bi-agent-kv-key">Expected</div><div class="bi-agent-kv-val">{_html_safe(item.get("expected"))}</div>'
+            f'<div class="bi-agent-kv-key">Supersedes</div><div class="bi-agent-kv-val">{_html_safe(supersedes or "—")}</div>'
+            "</div>"
+            f'<div class="bi-agent-chip-row">{ev_chips}</div>'
+            "</div>"
+        )
+    st.markdown(f'<div class="bi-agent-ledger-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
+    st.caption(
+        "Nhãn nghiệp vụ gốc được giữ cục bộ trên máy; agent chỉ đăng ký và kiểm định trên token ẩn danh (v0, v1...)."
+    )
+
+
+def _render_finding_card(
+    record: Any,
+    artifact: ValidatedAnalysisArtifact,
+    *,
+    rejected: bool = False,
+) -> None:
+    candidate = record.candidate
+    validation = record.validation
+    claim_label = "Quan sát" if candidate.claim_type == "observation" else "Đóng góp"
+    gates = [
+        ("numerical", validation.numerical),
+        ("evidence_linkage", validation.evidence_linkage),
+        ("scope", validation.scope),
+        ("interpretation", validation.interpretation),
+    ]
+    gate_chips = "".join(
+        f'<span class="bi-agent-chip {_gate_tone_class(state)}">'
+        f"{_html_safe(name)}: {_html_safe(state)}</span>"
+        for name, state in gates
+    )
+    scope_text = _scope_label(
+        candidate.scope,
+        is_root=candidate.evidence_id in set(artifact.root_evidence_ids),
+        group_label=candidate.label,
+        has_group=candidate.group_index is not None,
+    )
+    reasons_html = ""
+    if validation.reasons:
+        reason_chips = "".join(
+            f'<span class="bi-agent-chip bi-tone-amber">{_html_safe(code)}</span>'
+            for code in validation.reasons
+        )
+        reasons_html = f'<div class="bi-agent-chip-row">{reason_chips}</div>'
+    card_cls = "bi-agent-finding rejected" if rejected else "bi-agent-finding"
+    st.markdown(
+        f'<div class="{card_cls}">'
+        '<div class="bi-agent-step-head">'
+        f'<span class="bi-agent-chip bi-tone-cobalt">{_html_safe(candidate.finding_id)}</span>'
+        f'<span class="bi-agent-chip bi-tone-slate">{_html_safe(claim_label)}</span>'
+        f'<span class="bi-agent-chip bi-tone-teal">{_html_safe(candidate.evidence_id)}</span>'
+        "</div>"
+        f'<div class="bi-agent-chip-row">{gate_chips}</div>'
+        f'<div class="bi-agent-finding-text">{_html_safe(candidate.text)}</div>'
+        f"{reasons_html}"
+        f'<div class="bi-agent-finding-scope">{_html_safe(scope_text)}</div>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_agent_findings_and_breakdowns(artifact: ValidatedAnalysisArtifact) -> None:
+    status = _artifact_status(artifact) or "UNKNOWN"
+    accepted = _accepted_findings(artifact)
+    rejected = [record for record in artifact.findings if not record.validation.accepted]
+
+    st.markdown(
+        '<div class="bi-agent-section-head">Kiểm định 4 cổng &amp; Kết luận (4-Gate Claim Validator)</div>',
+        unsafe_allow_html=True,
+    )
+
+    if artifact.goal_disposition == "unsupported_causal" or status == "ABSTAINED":
+        is_causal = artifact.goal_disposition == "unsupported_causal"
+        missing_text = ", ".join(artifact.obligations.missing) or (
+            "goal.causal_explanation" if is_causal else "unfulfilled_root_obligations"
+        )
+        limitation_items = "".join(
+            f"<li>{_html_safe(item)}</li>" for item in artifact.limitations
+        )
+        reason_chip = (
+            '<span class="bi-agent-chip bi-tone-amber">CAUSAL_GOAL_OUTSIDE_SCOPE</span>'
+            if is_causal
+            else '<span class="bi-agent-chip bi-tone-amber">INSUFFICIENT_EVIDENCE</span>'
+        )
+        abstain_title = (
+            "Từ chối kết luận nhân quả — không xuất bản kết luận gốc được chấp nhận"
+            if is_causal
+            else "Chưa đủ bằng chứng định lượng — từ chối xuất bản kết luận gốc"
+        )
+        abstain_body = (
+            "Câu hỏi yêu cầu giải thích nguyên nhân (<em>why / tại sao</em>). Đóng góp kế toán từ "
+            "dữ liệu doanh số không chứng minh được quan hệ nhân quả bên ngoài, nên hệ thống chủ động "
+            "từ chối kết luận với <code>accepted_finding_ids = []</code> và giữ nguyên toàn bộ bằng chứng "
+            "mô tả để đối soát."
+            if is_causal
+            else "Bằng chứng thu thập được chưa đáp ứng đủ nghĩa vụ phân tích ở phạm vi gốc, nên hệ thống "
+            "giữ <code>accepted_finding_ids = []</code> thay vì suy diễn kết luận."
+        )
+        st.markdown(
+            '<div class="bi-agent-abstain">'
+            '<div class="bi-agent-step-head">'
+            '<span class="bi-agent-status-badge bi-tone-amber">ABSTAINED</span>'
+            f'<span class="bi-agent-chip bi-tone-amber">{_html_safe(artifact.goal_disposition)}</span>'
+            f"{reason_chip}"
+            "</div>"
+            f'<div class="bi-agent-abstain-title">{abstain_title}</div>'
+            f'<p class="bi-agent-abstain-body">{abstain_body}</p>'
+            f'<div class="bi-agent-kv">'
+            f'<div class="bi-agent-kv-key">Accepted Root</div><div class="bi-agent-kv-val">0 / {len(artifact.findings)} (accepted_finding_ids = [])</div>'
+            f'<div class="bi-agent-kv-key">Missing Goal</div><div class="bi-agent-kv-val">{_html_safe(missing_text)}</div>'
+            "</div>"
+            f"<ul>{limitation_items}</ul>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        if rejected:
+            with st.expander(
+                f"Xem {len(rejected)} ứng viên kết luận bị chặn bởi 4-Gate Validator",
+                expanded=False,
+            ):
+                for record in rejected:
+                    _render_finding_card(record, artifact, rejected=True)
+        return
+
+    if artifact.errors:
+        for err in artifact.errors:
+            st.error(f"{err.code}: {_safe_ui_text(err.message)}")
+
+    if not accepted:
+        st.info("Lượt chạy không có kết luận nào vượt qua đủ 4 cổng kiểm định.")
+    else:
+        for record in accepted:
+            _render_finding_card(record, artifact, rejected=False)
+
+    if rejected:
+        with st.expander(
+            f"Xem {len(rejected)} ứng viên kết luận không được chấp nhận",
+            expanded=False,
+        ):
+            for record in rejected:
+                _render_finding_card(record, artifact, rejected=True)
+
+    root_breakdowns, narrowed_evidence = _evidence_sections(artifact)
+    if root_breakdowns:
+        st.markdown(
+            '<div class="bi-agent-section-head">Phân rã đóng góp theo chiều đã xác minh</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(
+            "Mỗi dimension là một lát cắt độc lập của cùng biến động ròng; không cộng các bảng với nhau."
+        )
+        for result in root_breakdowns:
+            scope = _plain_mapping(result.get("scope"))
+            dimension = _plain_label(scope.get("dimension"), null_label=UNAVAILABLE)
+            st.markdown("#### Phân rã theo")
+            _render_plain_text(dimension)
+            _render_plain_text(_scope_label(scope, is_root=True))
+            display, chart = _breakdown_presentation(result)
+            st.dataframe(display, hide_index=True, width="stretch")
+            if not chart.empty:
+                st.bar_chart(chart, x="Nhóm", y="Chênh lệch", color="#0D9488")
+    if narrowed_evidence:
+        with st.expander("Bằng chứng ở phạm vi thu hẹp (Narrowed Scope)", expanded=False):
+            for result in narrowed_evidence:
+                scope = _plain_mapping(result.get("scope"))
+                _render_plain_text(_scope_label(scope))
+                if result.get("tool") == "breakdown_change":
+                    display, _ = _breakdown_presentation(result)
+                    st.dataframe(display, hide_index=True, width="stretch")
+
+    if artifact.limitations or artifact.obligations.missing or artifact.clarification_request:
+        with st.expander("Giới hạn và nghĩa vụ còn thiếu", expanded=False):
+            for limitation in artifact.limitations:
+                st.caption("• " + _safe_ui_text(limitation))
+            if artifact.obligations.missing:
+                st.caption(
+                    "Nghĩa vụ còn thiếu: "
+                    + ", ".join(_safe_ui_text(item) for item in artifact.obligations.missing)
+                )
+            if artifact.clarification_request:
+                st.info(_safe_ui_text(artifact.clarification_request))
+
+
+def _render_interactive_agent_tab(store: RunStore) -> None:
+    _render_agent_header()
+
+    exec_mode = st.radio(
+        "Chế độ thực thi Interactive Agent",
+        [_AGENT_MODE_REPLAY, _AGENT_MODE_LIVE],
+        key="agent_exec_mode",
+        horizontal=True,
+    )
+    is_live = exec_mode == _AGENT_MODE_LIVE
+
+    selected_scenario = "full_breakdown"
+    live_model = ""
+    live_base_url = OpenAICompatibleAdapter.DEFAULT_BASE_URL
+    live_key_env = "OPENAI_API_KEY"
+    live_max_cost = 0.50
+
+    if not is_live:
+        selected_scenario = st.selectbox(
+            "Kịch bản Replay",
+            options=_AGENT_PRESET_OPTIONS,
+            format_func=lambda key: _AGENT_PRESET_LABELS.get(key, key),
+            key="agent_replay_scenario",
+            on_change=_sync_agent_preset_question,
+        )
+        if selected_scenario in _REPLAY_SCENARIO_MAP:
+            st.caption(_REPLAY_SCENARIO_MAP[selected_scenario]["description"])
+        else:
+            st.caption(
+                "Tự động điều tuyến offline dựa trên câu hỏi tùy chỉnh (hỗ trợ cả câu hỏi nhân quả và giả thuyết)."
+            )
+        if "agent_last_preset" not in st.session_state:
+            st.session_state["agent_last_preset"] = selected_scenario
+        if "agent_question" not in st.session_state:
+            st.session_state["agent_question"] = _AGENT_DEFAULT_QUESTIONS[selected_scenario]
+        elif selected_scenario != st.session_state.get("agent_last_preset"):
+            st.session_state["agent_last_preset"] = selected_scenario
+            if selected_scenario != "custom":
+                st.session_state["agent_question"] = _AGENT_DEFAULT_QUESTIONS[selected_scenario]
+    else:
+        if "agent_question" not in st.session_state:
+            st.session_state["agent_question"] = _AGENT_DEFAULT_QUESTIONS["full_breakdown"]
+        st.markdown(
+            '<div class="bi-agent-policy-notice">'
+            "<strong>Chính sách Egress cho chế độ Live:</strong> Chỉ chạy trên dataset giả lập "
+            '(<code>dataset_class="synthetic"</code>), mã hóa nhãn thành token ẩn danh '
+            "(<code>v0, v1...</code>), chặn PII cục bộ bằng <code>FORBIDDEN_TEXT</code> và áp dụng "
+            "giới hạn chi phí/số lượt gọi hữu hạn. API key chỉ được đọc từ biến môi trường trên máy chủ."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        cfg_left, cfg_right = st.columns(2)
+        with cfg_left:
+            live_model = st.text_input(
+                "Model ID",
+                value=os.getenv("BI_ANALYST_LLM_MODEL", "gpt-4o-mini"),
+                placeholder="gpt-4o-mini / llama-3.3-70b-versatile / gemini-2.5-flash",
+                key="agent_live_model",
+            )
+            live_key_env = st.text_input(
+                "Tên biến môi trường API Key",
+                value="OPENAI_API_KEY",
+                help="Chỉ nhập tên biến môi trường (ví dụ OPENAI_API_KEY, GROQ_API_KEY, GEMINI_API_KEY). Không nhập key trực tiếp.",
+                key="agent_live_key_env",
+            )
+        with cfg_right:
+            live_base_url = st.text_input(
+                "HTTPS Base URL",
+                value=os.getenv("BI_ANALYST_LLM_BASE_URL", OpenAICompatibleAdapter.DEFAULT_BASE_URL),
+                placeholder="https://api.openai.com/v1",
+                key="agent_live_base_url",
+            )
+            live_max_cost = st.number_input(
+                "Giới hạn chi phí tối đa (USD)",
+                min_value=0.01,
+                max_value=10.0,
+                value=0.50,
+                step=0.05,
+                format="%.2f",
+                key="agent_live_max_cost",
+            )
+
+    agent_question = st.text_area(
+        "Câu hỏi cho Interactive Agent",
+        key="agent_question",
+        height=88,
+    )
+    date_cols = st.columns(4)
+    prev_start = date_cols[0].date_input("Kỳ trước · từ", date(2026, 1, 1), key="agent_prev_start")
+    prev_end = date_cols[1].date_input(
+        "Kỳ trước · đến (loại trừ)", date(2026, 2, 1), key="agent_prev_end"
+    )
+    curr_start = date_cols[2].date_input(
+        "Kỳ hiện tại · từ", date(2026, 2, 1), key="agent_curr_start"
+    )
+    curr_end = date_cols[3].date_input(
+        "Kỳ hiện tại · đến (loại trừ)", date(2026, 3, 1), key="agent_curr_end"
+    )
+    agent_dimensions = st.multiselect(
+        "Chiều phân tích",
+        options=["Region", "Product"],
+        default=["Region", "Product"],
+        key="agent_dimensions",
+    )
+
+    if st.button("Chạy Interactive Agent", type="primary", key="agent_launch_btn"):
+        sensitive_inputs: list[str] = [agent_question, *agent_dimensions]
+        if is_live:
+            sensitive_inputs.extend([live_model, live_base_url, live_key_env])
+        if any(FORBIDDEN_TEXT.search(text) for text in sensitive_inputs if isinstance(text, str)):
+            _clear_agent_run_state()
+            st.error(
+                "SENSITIVE_TEXT: Câu hỏi chứa nội dung nhạy cảm (email/token/key) nên đã bị chặn cục bộ."
+            )
+            return
+        if not agent_question.strip():
+            st.warning("Vui lòng nhập câu hỏi nghiệp vụ trước khi chạy Interactive Agent.")
+            return
+        try:
+            analysis_request = AnalysisRequest(
+                question=agent_question.strip(),
+                metric_id="Revenue",
+                previous=Period(start=prev_start, end=prev_end),
+                current=Period(start=curr_start, end=curr_end),
+                dimensions=list(agent_dimensions),
+            )
+            sales_path = ROOT / "examples" / "sales.csv"
+            contract_path = ROOT / "examples" / "business_config.json"
+            contract = BusinessContract.model_validate_json(
+                contract_path.read_text(encoding="utf-8")
+            )
+            raw_bytes = read_csv_bytes(sales_path, DataPolicy(dataset_class="synthetic"))
+            dataset_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+            if is_live:
+                cleaned_env = live_key_env.strip()
+                if not _ENV_VAR_PATTERN.fullmatch(cleaned_env):
+                    raise BIError(
+                        "API_KEY_MISSING",
+                        "Tên biến môi trường API Key phải là định danh chữ hoa hợp lệ (ví dụ OPENAI_API_KEY).",
+                    )
+                cleaned_base = _validate_https_base_url(live_base_url.strip())
+                approved_endpoint = (
+                    cleaned_base
+                    if cleaned_base.endswith("/chat/completions")
+                    else f"{cleaned_base}/chat/completions"
+                )
+                policy = build_interactive_policy(
+                    dataset_hash,
+                    contract,
+                    live=True,
+                    approved_endpoint=approved_endpoint,
+                    max_cost_usd=float(live_max_cost),
+                )
+                adapter: Any = OpenAICompatibleAdapter(
+                    model=live_model.strip(),
+                    base_url=cleaned_base,
+                    api_key_env=cleaned_env,
+                    purpose="analysis",
+                )
+                mode_label = f"Live · {adapter.model}"
+            else:
+                policy = build_interactive_policy(dataset_hash, contract, live=False)
+                scenario_arg = None if selected_scenario == "custom" else selected_scenario
+                adapter = ReplayAdapter(scenario_id=scenario_arg)
+                mode_label = f"Replay · {_AGENT_PRESET_LABELS.get(selected_scenario, selected_scenario)}"
+
+            agent_store = RunStore(
+                root=store.root / "interactive_agent",
+                owner=st.session_state.owner,
+            )
+            agent_run_id = ingest_run(raw_bytes, contract, policy, agent_store)
+            with st.spinner("Đang thực thi Interactive Agent và đối soát 4 cổng kiểm định..."):
+                agent_report = AgentRunner(agent_store, adapter).run(
+                    agent_run_id, analysis_request
+                )
+            artifact_payload = agent_store.read(agent_run_id, "validated_analysis.json")
+            artifact = ValidatedAnalysisArtifact.model_validate(artifact_payload)
+            try:
+                agent_state = agent_store.read(agent_run_id, "agent_state.json")
+            except BIError:
+                agent_state = None
+            st.session_state["agent_run_id"] = agent_run_id
+            st.session_state["agent_artifact"] = artifact.model_dump(mode="json")
+            st.session_state["agent_state"] = agent_state
+            st.session_state["agent_report"] = agent_report
+            st.session_state["agent_mode_label"] = mode_label
+        except BIError as error:
+            _clear_agent_run_state()
+            safe_msg = _safe_ui_text(
+                error.message, fallback="Yêu cầu bị từ chối theo chính sách an toàn."
+            )
+            st.error(f"{error.code}: {safe_msg}")
+            return
+        except (ValidationError, OSError):
+            _clear_agent_run_state()
+            st.error("Tham số câu hỏi, khoảng thời gian hoặc dữ liệu demo không hợp lệ.")
+            return
+
+    if "agent_artifact" not in st.session_state:
+        st.markdown(
+            '<div class="bi-agent-empty">'
+            "Chọn một kịch bản <strong>Replay</strong> (hoặc bật <strong>Live</strong>) rồi nhấn "
+            "<strong>Chạy Interactive Agent</strong> để xem toàn bộ trace thực thi, "
+            "sổ tự hiệu chỉnh giả thuyết và kết quả kiểm định 4 cổng."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    try:
+        artifact = ValidatedAnalysisArtifact.model_validate(st.session_state["agent_artifact"])
+    except (ValidationError, TypeError, ValueError):
+        st.warning("Artifact của lượt chạy Interactive Agent không hợp lệ. Hãy chạy lại.")
+        return
+
+    agent_state = st.session_state.get("agent_state")
+    agent_run_id = str(st.session_state.get("agent_run_id") or "")
+    mode_label = str(st.session_state.get("agent_mode_label") or "Replay")
+    predictions = (
+        agent_state.get("predictions", [])
+        if isinstance(agent_state, dict) and isinstance(agent_state.get("predictions"), list)
+        else []
+    )
+    trace_steps = _build_agent_trace_steps(artifact, agent_state)
+
+    _render_agent_telemetry(artifact, run_id=agent_run_id, mode_label=mode_label)
+    _render_agent_timeline(trace_steps, artifact)
+    _render_hypothesis_ledger(predictions)
+    _render_agent_findings_and_breakdowns(artifact)
+
+    trace_bundle = {
+        "run_id": agent_run_id,
+        "mode_label": mode_label,
+        "status": _artifact_status(artifact),
+        "goal_disposition": artifact.goal_disposition,
+        "sufficiency_status": artifact.sufficiency_status,
+        "predictions": predictions,
+        "steps": trace_steps,
+        "validated_artifact": artifact.model_dump(mode="json"),
+    }
+    st.download_button(
+        "Tải Agent Trace & Validated Artifact JSON",
+        json.dumps(trace_bundle, ensure_ascii=False, indent=2),
+        "agent_trace_artifact.json",
+        "application/json",
+        key="agent_download_btn",
+    )
+
+
+def _render_local_workflow(store: RunStore, *, source: str, running: bool) -> None:
     uploaded = None
     if source == "Upload CSV":
         uploaded = st.file_uploader("CSV UTF-8, tối đa 50 MiB", type=["csv"])
@@ -1013,3 +2253,30 @@ def main():
                 "EvidenceBI_PowerBI.zip",
                 "application/zip",
             )
+
+
+def main():
+    st.set_page_config(page_title="Evidence BI Analyst", page_icon="📊", layout="wide")
+    st.title("Evidence BI Analyst")
+    st.caption("Phân tích có bằng chứng · Xác nhận định nghĩa dữ liệu · Xuất Power BI")
+    if "owner" not in st.session_state:
+        st.session_state.owner = uuid.uuid4().hex
+    store = RunStore(owner=st.session_state.owner)
+    cleanup_expired_sessions(store.root)
+    st.sidebar.header("Môi trường")
+    st.sidebar.success("Ứng dụng local · 127.0.0.1")
+    running = "job" in st.session_state and not st.session_state.job.done()
+    st.sidebar.caption(
+        "Dữ liệu doanh nghiệp thật mặc định không được gửi cloud. File export có thể chứa dữ liệu của phiên."
+    )
+    source = st.sidebar.radio("Nguồn dữ liệu", ["Dữ liệu sales giả lập", "Upload CSV"])
+    tab_local, tab_agent = st.tabs(
+        [
+            "Phân tích cục bộ & Xuất Power BI",
+            "Interactive AI Agent (Replay / Live)",
+        ]
+    )
+    with tab_local:
+        _render_local_workflow(store, source=source, running=running)
+    with tab_agent:
+        _render_interactive_agent_tab(store)
