@@ -19,3 +19,4 @@ Follow Global Multi-Agent Playbook & `docs/plans/2026-12-02-innotech-interactive
 - **CAUSAL ABSTENTION:** Causal "why/tại sao" questions must explicitly abstain.
 - **EGRESS SAFETY:** Default policy remains `local_only` (zero network egress even if keys exist); `interactive_agent` mode still enforces `FORBIDDEN_TEXT` PII blocking, opaque `v0, v1...` tokens, and finite cost/call caps.
 - **PORT ISOLATION:** FastAPI uses host port `8030` and Streamlit uses `8501`; never bind host `8000`.
+- **WINDOWS SANDBOX TEMP:** Prefix pytest with `$env:TEMP = "$env:LOCALAPPDATA\Temp"; $env:TMP = "$env:LOCALAPPDATA\Temp"` so deep PBIR export paths stay under Windows 260-char MAX_PATH; never run `Remove-Item` without `-Confirm:$false`.
