@@ -585,6 +585,9 @@ def test_interactive_agent_replay_full_breakdown_renders_trace_and_keeps_tab1_is
 
     rendered = _all_markdown_text(app)
     assert "COMPLETED" in rendered
+    assert "Replay Steps (0 LLM Calls)" in rendered
+    assert "N/A (offline)" in rendered
+    assert "Model Calls" not in rendered
     assert "compare_periods" in rendered
     assert "breakdown_change" in rendered
     assert artifact["root_evidence_ids"][0] in rendered
@@ -593,6 +596,7 @@ def test_interactive_agent_replay_full_breakdown_renders_trace_and_keeps_tab1_is
     assert "evidence_linkage: passed" in rendered
     assert "scope: passed" in rendered
     assert "interpretation: passed" in rendered
+    assert any("examples/sales.csv" in item.value for item in app.caption)
 
 
 def test_interactive_agent_replay_hypothesis_revision_displays_h1_to_h2_ledger(
@@ -626,6 +630,8 @@ def test_interactive_agent_replay_hypothesis_revision_displays_h1_to_h2_ledger(
     assert "H2" in rendered
     assert "supported_by_observation" in rendered
     assert "supersedes H1" in rendered
+    assert "v0 · North (local label, never sent)" in rendered
+    assert "v1 · South (local label, never sent)" in rendered
     assert "COMPLETED" in rendered
 
 
@@ -658,6 +664,7 @@ def test_interactive_agent_replay_causal_abstention_blocks_root_findings(
     assert "unsupported_causal" in rendered
     assert "CAUSAL_GOAL_OUTSIDE_SCOPE" in rendered
     assert "accepted_finding_ids = []" in rendered
+    assert "Causal goal gate -&gt; ABSTAINED (unsupported_causal)" in rendered
 
 
 def test_interactive_agent_blocks_pii_without_echoing_sensitive_text(tmp_path, monkeypatch):
@@ -679,3 +686,135 @@ def test_interactive_agent_blocks_pii_without_echoing_sensitive_text(tmp_path, m
 
     runtime_files = [p for p in (tmp_path / "runtime").rglob("*") if p.is_file()]
     assert runtime_files == []
+
+
+def test_interactive_agent_edited_question_auto_switches_preset_to_custom(tmp_path, monkeypatch):
+    monkeypatch.setenv("BI_ANALYST_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("BI_ANALYST_POLICY", raising=False)
+    app = AppTest.from_file(APP, default_timeout=45).run()
+    assert not app.exception
+
+    app.selectbox(key="agent_replay_scenario").select("causal_abstention").run()
+    assert not app.exception
+
+    edited_question = "What changed in revenue between January and February?"
+    app.text_area(key="agent_question").set_value(edited_question).run()
+    assert not app.exception
+    assert app.selectbox(key="agent_replay_scenario").value == "custom"
+
+    app.button(key="agent_launch_btn").click().run()
+    assert not app.exception
+    assert len(app.metric) == 0
+
+    artifact = app.session_state["agent_artifact"]
+    assert artifact["sufficiency_status"] == "completed"
+    assert artifact["goal_disposition"] == "supported_descriptive"
+    assert len(artifact["accepted_finding_ids"]) >= 1
+    assert app.session_state["agent_mode_label"] == "Replay · Custom Question (Auto-routed)"
+
+    rendered = _all_markdown_text(app)
+    assert "COMPLETED" in rendered
+    assert "Mode: Replay · Custom Question (Auto-routed)" in rendered
+    assert "ABSTAINED" not in rendered
+    assert "Causal Abstention (Why / Tại sao)" not in rendered
+    assert "unsupported_causal" not in rendered
+    assert "CAUSAL_GOAL_OUTSIDE_SCOPE" not in rendered
+
+
+def test_interactive_agent_live_mode_with_unset_keys_shows_api_docs_notice(tmp_path, monkeypatch):
+    monkeypatch.setenv("BI_ANALYST_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("BI_ANALYST_POLICY", raising=False)
+    for var in ("OPENAI_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY", "BI_ANALYST_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    app = AppTest.from_file(APP, default_timeout=45).run()
+    assert not app.exception
+
+    app.radio(key="agent_exec_mode").set_value(ui_module._AGENT_MODE_LIVE).run()
+    assert not app.exception
+    assert len(app.metric) == 0
+    assert app.selectbox(key="agent_live_provider").value == "openai"
+    assert any(
+        "OPENAI_API_KEY" in item.value and "127.0.0.1:8030/docs" in item.value
+        for item in app.info
+    )
+    rendered = _all_markdown_text(app)
+    assert "chặn mẫu nhạy cảm (email/credential/key) bằng FORBIDDEN_TEXT" in rendered
+
+
+def test_agent_trace_steps_strip_model_prose_and_live_telemetry_preserves_none(monkeypatch):
+    fake_artifact = SimpleNamespace(
+        mode="live_agent",
+        execution_status="succeeded",
+        sufficiency_status="completed",
+        goal_disposition="supported_descriptive",
+        findings=[],
+        accepted_finding_ids=[],
+        rejected_finding_ids=[],
+        root_evidence_ids=["EV_COMPARE"],
+        evidence_registry={
+            "EV_COMPARE": {
+                "evidence_id": "EV_COMPARE",
+                "tool": "compare_periods",
+                "scope": {"dimension": None},
+            },
+            "EV_REGION": {
+                "evidence_id": "EV_REGION",
+                "tool": "breakdown_change",
+                "scope": {"dimension": "Region"},
+            },
+        },
+        confirmed_contract_snapshot=SimpleNamespace(dimensions={"Region": "Region"}),
+        investigation_trace=[],
+        errors=[],
+        clarification_request="Revenue rose 91%. Confirm?",
+        usage=SimpleNamespace(
+            model_calls=None,
+            tool_calls=None,
+            input_tokens=None,
+            output_tokens=None,
+            cost_usd=None,
+            elapsed_seconds=None,
+        ),
+        content_fingerprint="a" * 64,
+        root_request=SimpleNamespace(
+            previous={"start": "2026-01-01", "end": "2026-02-01"},
+            current={"start": "2026-02-01", "end": "2026-03-01"},
+        ),
+    )
+    fake_state = {
+        "predictions": [],
+        "trace": [
+            {
+                "event": "tool_requested",
+                "tool": "breakdown_change",
+                "reason": "Revenue rose 91%.",
+                "hypothesis": "Revenue rose 91%.",
+            },
+            {
+                "event": "tool_completed",
+                "tool": "breakdown_change",
+                "evidence_id": "EV_REGION",
+            },
+            {
+                "event": "ask",
+                "reason": "Revenue rose 91%.",
+            },
+        ],
+    }
+
+    steps = ui_module._build_agent_trace_steps(fake_artifact, fake_state)
+    serialized = json.dumps(steps)
+    assert "Revenue rose 91%." not in serialized
+    assert "91%" not in serialized
+    assert steps[0]["reason"] == "Requested breakdown_change on Region."
+    assert steps[2]["reason"] == "Clarification requested on semantic or scope ambiguity."
+
+    rendered_chunks: list[str] = []
+    monkeypatch.setattr(ui_module.st, "markdown", lambda body, **_kw: rendered_chunks.append(body))
+    ui_module._render_agent_telemetry(fake_artifact, run_id="1" * 32, mode_label="Live · gpt-4o-mini")
+    telemetry_html = "\n".join(rendered_chunks)
+    assert "Model Calls" in telemetry_html
+    assert "$0.0000" not in telemetry_html
+    assert "0 / 0" not in telemetry_html
+    assert ">N/A<" in telemetry_html

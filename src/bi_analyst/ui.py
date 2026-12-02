@@ -30,7 +30,12 @@ from .contracts import (
 )
 from .data import duplicate_counts, load_csv_bytes, read_csv_bytes
 from .errors import BIError
-from .provider import OpenAICompatibleAdapter, _validate_https_base_url
+from .provider import (
+    OpenAICompatibleAdapter,
+    RunBudgetLedger,
+    available_live_providers,
+    resolve_live_provider,
+)
 from .replay_fixtures import REPLAY_SCENARIOS, ReplayAdapter
 from .runtime import AgentRunner
 from .security import FORBIDDEN_TEXT, build_interactive_policy
@@ -727,7 +732,7 @@ def show_report(report, artifact_payload: object = None):
 
 _AGENT_MODE_REPLAY = "Replay (Offline · Zero API Key)"
 _AGENT_MODE_LIVE = "Live (OpenAI / Groq / Gemini Compatible API)"
-_ENV_VAR_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_TRUSTED_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _VALID_AGENT_TOOLS = frozenset({"aggregate_metric", "compare_periods", "breakdown_change"})
 _REJECTION_EVENTS = frozenset(
     {"finish_rejected", "action_rejected", "prediction_rejected", "invalid_action", "retry"}
@@ -1046,6 +1051,60 @@ _AGENT_TAB_CSS = """
     line-height: 1.5;
     opacity: 0.86;
 }
+@media (prefers-color-scheme: dark) {
+    .bi-tone-teal {
+        color: #5EEAD4;
+        border-color: rgba(94, 234, 212, 0.45);
+        background: rgba(15, 118, 110, 0.24);
+    }
+    .bi-tone-amber {
+        color: #FBBF24;
+        border-color: rgba(251, 191, 36, 0.45);
+        background: rgba(180, 83, 9, 0.24);
+    }
+    .bi-tone-cobalt {
+        color: #93C5FD;
+        border-color: rgba(147, 197, 253, 0.45);
+        background: rgba(29, 78, 216, 0.24);
+    }
+    .bi-tone-crimson {
+        color: #FCA5A5;
+        border-color: rgba(252, 165, 165, 0.45);
+        background: rgba(185, 28, 28, 0.24);
+    }
+    .bi-tone-slate {
+        color: #E2E8F0;
+        border-color: rgba(148, 163, 184, 0.45);
+        background: rgba(51, 65, 85, 0.48);
+    }
+    .bi-agent-guardrail-pill {
+        color: #5EEAD4;
+        border-color: rgba(94, 234, 212, 0.42);
+        background: rgba(15, 118, 110, 0.22);
+    }
+    .bi-agent-policy-notice,
+    .bi-agent-abstain {
+        border-color: rgba(251, 191, 36, 0.45);
+        border-left-color: #FBBF24;
+        background: rgba(180, 83, 9, 0.2);
+    }
+    .bi-agent-ledger-banner {
+        border-color: rgba(94, 234, 212, 0.42);
+        border-left-color: #5EEAD4;
+        background: rgba(15, 118, 110, 0.2);
+    }
+    .bi-agent-step-hyp {
+        border-left-color: #93C5FD;
+        background: rgba(29, 78, 216, 0.2);
+    }
+    .bi-agent-telemetry-cell,
+    .bi-agent-step,
+    .bi-agent-ledger-card,
+    .bi-agent-finding {
+        background: rgba(30, 41, 59, 0.55);
+        border-color: rgba(148, 163, 184, 0.35);
+    }
+}
 </style>
 """
 
@@ -1063,10 +1122,25 @@ def _html_safe(value: object, *, fallback: str = "[redacted]") -> str:
 
 def _sync_agent_preset_question() -> None:
     preset = st.session_state.get("agent_replay_scenario", "full_breakdown")
+    st.session_state["agent_persisted_preset"] = preset
     if preset != st.session_state.get("agent_last_preset"):
         st.session_state["agent_last_preset"] = preset
         if preset != "custom" and preset in _AGENT_DEFAULT_QUESTIONS:
             st.session_state["agent_question"] = _AGENT_DEFAULT_QUESTIONS[preset]
+
+
+def _on_agent_question_change() -> None:
+    preset = st.session_state.get("agent_persisted_preset", "full_breakdown")
+    current_question = str(st.session_state.get("agent_question", "")).strip()
+    if (
+        preset != "custom"
+        and preset in _AGENT_DEFAULT_QUESTIONS
+        and current_question != _AGENT_DEFAULT_QUESTIONS[preset].strip()
+    ):
+        st.session_state["agent_persisted_preset"] = "custom"
+        st.session_state["agent_last_preset"] = "custom"
+        if st.session_state.get("agent_exec_mode", _AGENT_MODE_REPLAY) != _AGENT_MODE_LIVE:
+            st.session_state["agent_replay_scenario"] = "custom"
 
 
 def _clear_agent_run_state() -> None:
@@ -1110,6 +1184,35 @@ def _gate_tone_class(state: str) -> str:
     return "bi-tone-slate"
 
 
+def _find_agent_requested_dimension(
+    raw_trace: list[Any],
+    start_index: int,
+    tool: str | None,
+    artifact: ValidatedAnalysisArtifact,
+) -> str | None:
+    if tool != "breakdown_change":
+        return None
+    current = raw_trace[start_index]
+    if isinstance(current, dict):
+        raw_dim = current.get("dimension")
+        if isinstance(raw_dim, str) and raw_dim in artifact.confirmed_contract_snapshot.dimensions:
+            return raw_dim
+    for follow in raw_trace[start_index + 1 :]:
+        if not isinstance(follow, dict):
+            continue
+        follow_event = follow.get("event")
+        if follow_event == "tool_completed" and follow.get("tool") == "breakdown_change":
+            eid = follow.get("evidence_id")
+            if isinstance(eid, str) and eid in artifact.evidence_registry:
+                dim = artifact.evidence_registry[eid].get("scope", {}).get("dimension")
+                if isinstance(dim, str):
+                    return dim
+            break
+        if follow_event in {"tool_requested", "finish", "ask"}:
+            break
+    return None
+
+
 def _build_agent_trace_steps(
     artifact: ValidatedAnalysisArtifact,
     agent_state: dict[str, Any] | None,
@@ -1136,7 +1239,7 @@ def _build_agent_trace_steps(
     steps: list[dict[str, Any]] = []
     raw_trace = agent_state.get("trace") if isinstance(agent_state, dict) else None
     if isinstance(raw_trace, list) and raw_trace:
-        for entry in raw_trace:
+        for idx, entry in enumerate(raw_trace):
             if not isinstance(entry, dict):
                 continue
             raw_event = str(entry.get("event") or "unknown")
@@ -1159,14 +1262,11 @@ def _build_agent_trace_steps(
                 if isinstance(entry.get("prediction_id"), str)
                 else None
             )
+            pred = predictions_by_id.get(prediction_id) if prediction_id else None
             supersedes = (
                 entry.get("supersedes")
                 if isinstance(entry.get("supersedes"), str)
-                else (
-                    predictions_by_id[prediction_id].get("supersedes")
-                    if prediction_id in predictions_by_id
-                    else None
-                )
+                else (pred.get("supersedes") if isinstance(pred, dict) else None)
             )
             prediction_status: str | None = None
             if event == "prediction_checked" and isinstance(entry.get("status"), str):
@@ -1174,45 +1274,81 @@ def _build_agent_trace_steps(
             elif event == "prediction_proposed":
                 prediction_status = "proposed"
 
-            raw_reason = entry.get("reason")
-            reason = (
-                _safe_ui_text(raw_reason)
-                if isinstance(raw_reason, str) and raw_reason.strip()
+            # Synthesize reason and hypothesis strictly from typed fields;
+            # never expose raw model-authored entry["reason"], entry["hypothesis"], or ask text.
+            reason: str | None = None
+            hypothesis: str | None = None
+            raw_code = entry.get("code")
+            trusted_code = (
+                raw_code
+                if isinstance(raw_code, str) and _TRUSTED_CODE_RE.fullmatch(raw_code)
                 else None
             )
-            if reason is None:
-                if event == "ask" and artifact.clarification_request:
-                    reason = _safe_ui_text(artifact.clarification_request)
-                elif isinstance(entry.get("code"), str):
-                    reason = f"{raw_event}: {_safe_ui_text(entry['code'])}"
-                elif event == "prediction_proposed" and prediction_id:
-                    reason = (
-                        f"Revised prediction {prediction_id} superseding {supersedes}."
-                        if supersedes
-                        else f"Proposed prediction {prediction_id}."
-                    )
-                elif event == "prediction_checked" and prediction_id:
-                    reason = f"Checked prediction {prediction_id}: {prediction_status}."
-                elif event == "tool_completed" and tool:
-                    dimension = None
-                    if evidence_ids:
-                        dimension = (
-                            artifact.evidence_registry.get(evidence_ids[0], {})
-                            .get("scope", {})
-                            .get("dimension")
-                        )
-                    reason = (
-                        f"Completed {tool} ({dimension}) and recorded immutable evidence."
-                        if dimension
-                        else f"Completed {tool} and recorded immutable evidence."
-                    )
-                elif event == "finish":
-                    reason = "Finished bounded investigation with cited root evidence."
 
-            raw_hyp = entry.get("hypothesis")
-            hypothesis = (
-                _safe_ui_text(raw_hyp) if isinstance(raw_hyp, str) and raw_hyp.strip() else None
-            )
+            if event == "tool_requested":
+                if tool == "compare_periods":
+                    reason = "Requested compare_periods."
+                elif tool == "breakdown_change":
+                    dim = _find_agent_requested_dimension(raw_trace, idx, tool, artifact)
+                    reason = (
+                        f"Requested breakdown_change on {dim}."
+                        if dim
+                        else "Requested breakdown_change."
+                    )
+                elif tool == "aggregate_metric":
+                    reason = "Requested aggregate_metric."
+                else:
+                    reason = "Requested analytical tool."
+                if isinstance(pred, dict) and prediction_id:
+                    pred_dim = pred.get("dimension")
+                    pred_token = pred.get("label_token")
+                    pred_expected = pred.get("expected")
+                    hypothesis = f"Hypothesis {prediction_id}: {pred_dim} {pred_token} ({pred_expected})"
+            elif event == "tool_completed":
+                if tool and evidence_ids:
+                    reason = f"Completed {tool} ({', '.join(evidence_ids)})."
+                elif tool:
+                    reason = f"Completed {tool}."
+                else:
+                    reason = "Completed analytical tool."
+            elif event == "prediction_proposed":
+                if isinstance(pred, dict) and prediction_id:
+                    pred_dim = pred.get("dimension")
+                    pred_token = pred.get("label_token")
+                    pred_expected = pred.get("expected")
+                    reason = (
+                        f"Revised {prediction_id} superseding {supersedes} on {pred_dim} "
+                        f"({pred_token}: {pred_expected})."
+                        if supersedes
+                        else f"Proposed {prediction_id} on {pred_dim} ({pred_token}: {pred_expected})."
+                    )
+                    hypothesis = f"{prediction_id}: {pred_dim} {pred_token} -> {pred_expected}"
+                elif prediction_id:
+                    reason = (
+                        f"Revised {prediction_id} superseding {supersedes}."
+                        if supersedes
+                        else f"Proposed {prediction_id}."
+                    )
+                else:
+                    reason = "Proposed structured prediction."
+            elif event == "prediction_checked":
+                if prediction_id and evidence_ids:
+                    reason = (
+                        f"Checked {prediction_id}: {prediction_status} against {evidence_ids[0]}."
+                    )
+                elif prediction_id:
+                    reason = f"Checked {prediction_id}: {prediction_status}."
+                else:
+                    reason = "Checked structured prediction against evidence."
+            elif event == "ask":
+                reason = "Clarification requested on semantic or scope ambiguity."
+            elif event == "finish":
+                reason = "Completed investigation citing verified root evidence."
+            elif trusted_code is not None:
+                reason = f"{raw_event}: {trusted_code}"
+            else:
+                reason = f"Recorded {raw_event} event."
+
             steps.append(
                 {
                     "step_index": len(steps) + 1,
@@ -1251,8 +1387,8 @@ def _build_agent_trace_steps(
     rejected_count = len(artifact.rejected_finding_ids)
     if artifact.goal_disposition == "unsupported_causal":
         verdict_reason = (
-            f"4-gate finding_validation.py -> {status} ({artifact.goal_disposition}): "
-            f"0 accepted root findings, {rejected_count} blocked by CAUSAL_GOAL_OUTSIDE_SCOPE."
+            f"Causal goal gate -> ABSTAINED (unsupported_causal): 0 accepted root findings; "
+            f"4-gate validator blocked {rejected_count} root candidates (CAUSAL_GOAL_OUTSIDE_SCOPE)."
         )
     elif status == "ABSTAINED":
         verdict_reason = (
@@ -1323,13 +1459,23 @@ def _render_agent_telemetry(
     status = _artifact_status(artifact) or "UNKNOWN"
     usage = artifact.usage
     sufficiency = artifact.sufficiency_status or "N/A"
-    model_calls = str(usage.model_calls) if usage.model_calls is not None else "0"
-    tool_calls = str(usage.tool_calls) if usage.tool_calls is not None else "0"
-    if usage.input_tokens is not None or usage.output_tokens is not None:
-        tokens_text = f"{usage.input_tokens or 0:,} / {usage.output_tokens or 0:,}"
+    is_offline_replay = mode_label.startswith("Replay") or artifact.mode != "live_agent"
+    calls_label = "Replay Steps (0 LLM Calls)" if is_offline_replay else "Model Calls"
+    model_calls = str(usage.model_calls) if usage.model_calls is not None else "N/A"
+    tool_calls = str(usage.tool_calls) if usage.tool_calls is not None else "N/A"
+    if is_offline_replay:
+        tokens_text = "N/A (offline)"
+        cost_text = "N/A (offline)"
     else:
-        tokens_text = "0 / 0"
-    cost_text = f"${usage.cost_usd:.4f}" if usage.cost_usd is not None else "$0.0000"
+        if usage.input_tokens is not None and usage.output_tokens is not None:
+            tokens_text = f"{usage.input_tokens:,} / {usage.output_tokens:,}"
+        elif usage.input_tokens is not None:
+            tokens_text = f"{usage.input_tokens:,} / N/A"
+        elif usage.output_tokens is not None:
+            tokens_text = f"N/A / {usage.output_tokens:,}"
+        else:
+            tokens_text = "N/A"
+        cost_text = f"${usage.cost_usd:.4f}" if usage.cost_usd is not None else "N/A"
     elapsed_text = f"{usage.elapsed_seconds:.2f}s" if usage.elapsed_seconds is not None else "N/A"
     status_badge = (
         f'<span class="bi-agent-status-badge {_status_tone_class(status)}">'
@@ -1339,7 +1485,7 @@ def _render_agent_telemetry(
         ("Verdict", status_badge, True),
         ("Sufficiency", sufficiency, False),
         ("Goal Disposition", artifact.goal_disposition, False),
-        ("Model Calls", model_calls, False),
+        (calls_label, model_calls, False),
         ("Tool Calls", tool_calls, False),
         ("Input / Output Tokens", tokens_text, False),
         ("Cost USD", cost_text, False),
@@ -1479,9 +1625,54 @@ def _render_agent_timeline(
     st.markdown(f'<div class="bi-agent-timeline">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
-def _render_hypothesis_ledger(predictions: list[dict[str, Any]]) -> None:
+def _load_demo_local_label_map() -> dict[str, dict[str, str]]:
+    """Build local dimension -> token -> raw_label bridge matching PayloadBuilder sorting."""
+    try:
+        sales_path = ROOT / "examples" / "sales.csv"
+        contract_path = ROOT / "examples" / "business_config.json"
+        contract = BusinessContract.model_validate_json(contract_path.read_text(encoding="utf-8"))
+        policy = DataPolicy(dataset_class="synthetic")
+        raw_bytes = read_csv_bytes(sales_path, policy)
+        dataset = load_csv_bytes(raw_bytes, policy)
+    except (BIError, ValidationError, OSError):
+        return {}
+    token_map: dict[str, dict[str, str]] = {}
+    for dimension, column in contract.dimensions.items():
+        if column not in dataset.frame.columns:
+            continue
+        values = {
+            None if value in contract.null_tokens else value
+            for value in dataset.frame[column]
+        }
+        sorted_values = sorted(values, key=lambda v: (v is not None, v or ""))
+        token_map[dimension] = {
+            f"v{index}": _plain_label(value)
+            for index, value in enumerate(sorted_values)
+        }
+    return token_map
+
+
+def _format_local_token_label(
+    dimension: object,
+    token: object,
+    local_labels: dict[str, dict[str, str]] | None,
+) -> str:
+    token_str = str(token) if token is not None else "?"
+    dim_str = str(dimension) if dimension is not None else ""
+    raw_label = (local_labels or {}).get(dim_str, {}).get(token_str)
+    if raw_label is not None:
+        return f"{token_str} · {raw_label} (local label, never sent)"
+    return token_str
+
+
+def _render_hypothesis_ledger(
+    predictions: list[dict[str, Any]],
+    *,
+    local_labels: dict[str, dict[str, str]] | None = None,
+) -> None:
     if not predictions:
         return
+    resolved_labels = _load_demo_local_label_map() if local_labels is None else local_labels
     st.markdown(
         '<div class="bi-agent-section-head">Sổ theo dõi &amp; tự hiệu chỉnh giả thuyết (Hypothesis Ledger)</div>',
         unsafe_allow_html=True,
@@ -1496,9 +1687,17 @@ def _render_hypothesis_ledger(predictions: list[dict[str, Any]]) -> None:
         old_id = str(rev["supersedes"])
         new_id = str(rev.get("prediction_id") or "")
         old_item = by_id.get(old_id, {})
-        old_token = old_item.get("label_token", "?")
+        old_token = _format_local_token_label(
+            old_item.get("dimension") or rev.get("dimension"),
+            old_item.get("label_token", "?"),
+            resolved_labels,
+        )
         old_status = old_item.get("status", "unknown")
-        new_token = rev.get("label_token", "?")
+        new_token = _format_local_token_label(
+            rev.get("dimension"),
+            rev.get("label_token", "?"),
+            resolved_labels,
+        )
         new_status = rev.get("status", "unknown")
         st.markdown(
             '<div class="bi-agent-ledger-banner">'
@@ -1519,6 +1718,11 @@ def _render_hypothesis_ledger(predictions: list[dict[str, Any]]) -> None:
         status = str(item.get("status") or "proposed")
         tone_cls, accent_cls = _prediction_tone(status)
         supersedes = item.get("supersedes")
+        token_display = _format_local_token_label(
+            item.get("dimension"),
+            item.get("label_token"),
+            resolved_labels,
+        )
         ev_chips = "".join(
             f'<span class="bi-agent-chip bi-tone-teal">{_html_safe(eid)}</span>'
             for eid in (item.get("evidence_ids") or [])
@@ -1537,7 +1741,7 @@ def _render_hypothesis_ledger(predictions: list[dict[str, Any]]) -> None:
             "</div>"
             '<div class="bi-agent-kv">'
             f'<div class="bi-agent-kv-key">Dimension</div><div class="bi-agent-kv-val">{_html_safe(item.get("dimension"))}</div>'
-            f'<div class="bi-agent-kv-key">Opaque Token</div><div class="bi-agent-kv-val">{_html_safe(item.get("label_token"))}</div>'
+            f'<div class="bi-agent-kv-key">Opaque Token</div><div class="bi-agent-kv-val">{_html_safe(token_display)}</div>'
             f'<div class="bi-agent-kv-key">Expected</div><div class="bi-agent-kv-val">{_html_safe(item.get("expected"))}</div>'
             f'<div class="bi-agent-kv-key">Supersedes</div><div class="bi-agent-kv-val">{_html_safe(supersedes or "—")}</div>'
             "</div>"
@@ -1718,12 +1922,17 @@ def _render_agent_findings_and_breakdowns(artifact: ValidatedAnalysisArtifact) -
                     "Nghĩa vụ còn thiếu: "
                     + ", ".join(_safe_ui_text(item) for item in artifact.obligations.missing)
                 )
-            if artifact.clarification_request:
-                st.info(_safe_ui_text(artifact.clarification_request))
+            if artifact.sufficiency_status == "needs_input" or artifact.clarification_request:
+                st.info(
+                    "Semantic or scope clarification is required before quantitative conclusions can be finalized."
+                )
 
 
 def _render_interactive_agent_tab(store: RunStore) -> None:
     _render_agent_header()
+    st.caption(
+        "Tab này luôn dùng dataset giả lập examples/sales.csv; nguồn dữ liệu ở sidebar chỉ áp dụng cho Tab 1."
+    )
 
     exec_mode = st.radio(
         "Chế độ thực thi Interactive Agent",
@@ -1733,13 +1942,16 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
     )
     is_live = exec_mode == _AGENT_MODE_LIVE
 
-    selected_scenario = "full_breakdown"
+    selected_scenario = str(st.session_state.get("agent_persisted_preset", "full_breakdown"))
+    selected_provider = "openai"
     live_model = ""
-    live_base_url = OpenAICompatibleAdapter.DEFAULT_BASE_URL
-    live_key_env = "OPENAI_API_KEY"
     live_max_cost = 0.50
 
     if not is_live:
+        if "agent_persisted_preset" not in st.session_state:
+            st.session_state["agent_persisted_preset"] = "full_breakdown"
+        if "agent_replay_scenario" not in st.session_state:
+            st.session_state["agent_replay_scenario"] = st.session_state["agent_persisted_preset"]
         selected_scenario = st.selectbox(
             "Kịch bản Replay",
             options=_AGENT_PRESET_OPTIONS,
@@ -1747,6 +1959,7 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
             key="agent_replay_scenario",
             on_change=_sync_agent_preset_question,
         )
+        st.session_state["agent_persisted_preset"] = selected_scenario
         if selected_scenario in _REPLAY_SCENARIO_MAP:
             st.caption(_REPLAY_SCENARIO_MAP[selected_scenario]["description"])
         else:
@@ -1768,32 +1981,33 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
             '<div class="bi-agent-policy-notice">'
             "<strong>Chính sách Egress cho chế độ Live:</strong> Chỉ chạy trên dataset giả lập "
             '(<code>dataset_class="synthetic"</code>), mã hóa nhãn thành token ẩn danh '
-            "(<code>v0, v1...</code>), chặn PII cục bộ bằng <code>FORBIDDEN_TEXT</code> và áp dụng "
-            "giới hạn chi phí/số lượt gọi hữu hạn. API key chỉ được đọc từ biến môi trường trên máy chủ."
+            "(<code>v0, v1...</code>), chặn mẫu nhạy cảm (email/credential/key) bằng FORBIDDEN_TEXT "
+            "và áp dụng giới hạn chi phí/số lượt gọi hữu hạn. API key chỉ được đọc từ biến môi trường "
+            "gắn với nhà cung cấp được máy chủ cho phép."
             "</div>",
             unsafe_allow_html=True,
         )
+        providers = available_live_providers()
+        if (
+            "agent_live_provider" in st.session_state
+            and st.session_state["agent_live_provider"] not in providers
+        ):
+            st.session_state.pop("agent_live_provider", None)
         cfg_left, cfg_right = st.columns(2)
         with cfg_left:
+            selected_provider = st.selectbox(
+                "Nhà cung cấp Live (Allowlisted)",
+                options=list(providers.keys()),
+                format_func=lambda k: providers[k]["label"],
+                key="agent_live_provider",
+            )
             live_model = st.text_input(
                 "Model ID",
                 value=os.getenv("BI_ANALYST_LLM_MODEL", "gpt-4o-mini"),
                 placeholder="gpt-4o-mini / llama-3.3-70b-versatile / gemini-2.5-flash",
                 key="agent_live_model",
             )
-            live_key_env = st.text_input(
-                "Tên biến môi trường API Key",
-                value="OPENAI_API_KEY",
-                help="Chỉ nhập tên biến môi trường (ví dụ OPENAI_API_KEY, GROQ_API_KEY, GEMINI_API_KEY). Không nhập key trực tiếp.",
-                key="agent_live_key_env",
-            )
         with cfg_right:
-            live_base_url = st.text_input(
-                "HTTPS Base URL",
-                value=os.getenv("BI_ANALYST_LLM_BASE_URL", OpenAICompatibleAdapter.DEFAULT_BASE_URL),
-                placeholder="https://api.openai.com/v1",
-                key="agent_live_base_url",
-            )
             live_max_cost = st.number_input(
                 "Giới hạn chi phí tối đa (USD)",
                 min_value=0.01,
@@ -1803,11 +2017,22 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
                 format="%.2f",
                 key="agent_live_max_cost",
             )
+        selected_spec = providers[selected_provider]
+        st.caption(
+            f"Endpoint: {selected_spec['endpoint']} · Credential Env Var: {selected_spec['api_key_env']}"
+        )
+        if not os.getenv(selected_spec["api_key_env"], "").strip():
+            st.info(
+                f"Biến môi trường {selected_spec['api_key_env']} chưa được cấu hình trong tiến trình UI này. "
+                "Khi chạy bằng Docker Compose, chế độ Live nên được thực thi qua API tại "
+                "http://127.0.0.1:8030/docs."
+            )
 
     agent_question = st.text_area(
         "Câu hỏi cho Interactive Agent",
         key="agent_question",
         height=88,
+        on_change=_on_agent_question_change,
     )
     date_cols = st.columns(4)
     prev_start = date_cols[0].date_input("Kỳ trước · từ", date(2026, 1, 1), key="agent_prev_start")
@@ -1830,7 +2055,7 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
     if st.button("Chạy Interactive Agent", type="primary", key="agent_launch_btn"):
         sensitive_inputs: list[str] = [agent_question, *agent_dimensions]
         if is_live:
-            sensitive_inputs.extend([live_model, live_base_url, live_key_env])
+            sensitive_inputs.append(live_model)
         if any(FORBIDDEN_TEXT.search(text) for text in sensitive_inputs if isinstance(text, str)):
             _clear_agent_run_state()
             st.error(
@@ -1839,6 +2064,17 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
             return
         if not agent_question.strip():
             st.warning("Vui lòng nhập câu hỏi nghiệp vụ trước khi chạy Interactive Agent.")
+            return
+        if prev_end <= prev_start:
+            st.warning("Kỳ trước không hợp lệ: ngày kết thúc (loại trừ) phải sau ngày bắt đầu.")
+            return
+        if curr_end <= curr_start:
+            st.warning("Kỳ hiện tại không hợp lệ: ngày kết thúc (loại trừ) phải sau ngày bắt đầu.")
+            return
+        if max(prev_start, curr_start) < min(prev_end, curr_end):
+            st.warning(
+                "Hai khoảng thời gian đang chồng lặp: kỳ trước và kỳ hiện tại không được giao nhau."
+            )
             return
         try:
             analysis_request = AnalysisRequest(
@@ -1856,44 +2092,58 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
             raw_bytes = read_csv_bytes(sales_path, DataPolicy(dataset_class="synthetic"))
             dataset_hash = hashlib.sha256(raw_bytes).hexdigest()
 
-            if is_live:
-                cleaned_env = live_key_env.strip()
-                if not _ENV_VAR_PATTERN.fullmatch(cleaned_env):
-                    raise BIError(
-                        "API_KEY_MISSING",
-                        "Tên biến môi trường API Key phải là định danh chữ hoa hợp lệ (ví dụ OPENAI_API_KEY).",
-                    )
-                cleaned_base = _validate_https_base_url(live_base_url.strip())
-                approved_endpoint = (
-                    cleaned_base
-                    if cleaned_base.endswith("/chat/completions")
-                    else f"{cleaned_base}/chat/completions"
-                )
-                policy = build_interactive_policy(
-                    dataset_hash,
-                    contract,
-                    live=True,
-                    approved_endpoint=approved_endpoint,
-                    max_cost_usd=float(live_max_cost),
-                )
-                adapter: Any = OpenAICompatibleAdapter(
-                    model=live_model.strip(),
-                    base_url=cleaned_base,
-                    api_key_env=cleaned_env,
-                    purpose="analysis",
-                )
-                mode_label = f"Live · {adapter.model}"
-            else:
-                policy = build_interactive_policy(dataset_hash, contract, live=False)
-                scenario_arg = None if selected_scenario == "custom" else selected_scenario
-                adapter = ReplayAdapter(scenario_id=scenario_arg)
-                mode_label = f"Replay · {_AGENT_PRESET_LABELS.get(selected_scenario, selected_scenario)}"
-
             agent_store = RunStore(
                 root=store.root / "interactive_agent",
                 owner=st.session_state.owner,
             )
-            agent_run_id = ingest_run(raw_bytes, contract, policy, agent_store)
+
+            if is_live:
+                spec = resolve_live_provider(selected_provider)
+                if not live_model.strip():
+                    raise BIError("MODEL_REQUIRED", "Choose an explicit API model before running.")
+                policy = build_interactive_policy(
+                    dataset_hash,
+                    contract,
+                    live=True,
+                    approved_endpoint=spec["endpoint"],
+                    max_cost_usd=float(live_max_cost),
+                )
+                agent_run_id = ingest_run(raw_bytes, contract, policy, agent_store)
+                ledger = RunBudgetLedger.open_or_create(
+                    agent_store._path(agent_run_id) / "live_budget_ledger.json",
+                    max_model_calls=policy.max_model_calls,
+                    max_cost_usd=policy.max_cost_usd,
+                    input_usd_per_million=policy.input_usd_per_million,
+                    output_usd_per_million=policy.output_usd_per_million,
+                )
+                adapter: Any = OpenAICompatibleAdapter(
+                    model=live_model.strip(),
+                    provider_id=spec["id"],
+                    base_url=spec["base_url"],
+                    api_key_env=spec["api_key_env"],
+                    purpose="analysis",
+                    budget_ledger=ledger,
+                )
+                mode_label = f"Live · {adapter.model}"
+            else:
+                effective_scenario = selected_scenario
+                if (
+                    effective_scenario != "custom"
+                    and effective_scenario in _AGENT_DEFAULT_QUESTIONS
+                    and agent_question.strip()
+                    != _AGENT_DEFAULT_QUESTIONS[effective_scenario].strip()
+                ):
+                    effective_scenario = "custom"
+                    st.session_state["agent_persisted_preset"] = "custom"
+                    st.session_state["agent_last_preset"] = "custom"
+                policy = build_interactive_policy(dataset_hash, contract, live=False)
+                scenario_arg = None if effective_scenario == "custom" else effective_scenario
+                adapter = ReplayAdapter(scenario_id=scenario_arg)
+                mode_label = (
+                    f"Replay · {_AGENT_PRESET_LABELS.get(effective_scenario, effective_scenario)}"
+                )
+                agent_run_id = ingest_run(raw_bytes, contract, policy, agent_store)
+
             with st.spinner("Đang thực thi Interactive Agent và đối soát 4 cổng kiểm định..."):
                 agent_report = AgentRunner(agent_store, adapter).run(
                     agent_run_id, analysis_request
@@ -1947,10 +2197,11 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
         else []
     )
     trace_steps = _build_agent_trace_steps(artifact, agent_state)
+    local_labels = _load_demo_local_label_map() if predictions else None
 
     _render_agent_telemetry(artifact, run_id=agent_run_id, mode_label=mode_label)
     _render_agent_timeline(trace_steps, artifact)
-    _render_hypothesis_ledger(predictions)
+    _render_hypothesis_ledger(predictions, local_labels=local_labels)
     _render_agent_findings_and_breakdowns(artifact)
 
     trace_bundle = {

@@ -10,7 +10,7 @@ services:
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       BI_ANALYST_LLM_MODEL: ${BI_ANALYST_LLM_MODEL:-}
-      BI_ANALYST_LLM_BASE_URL: ${BI_ANALYST_LLM_BASE_URL:-https://api.openai.com/v1}
+      BI_ANALYST_LLM_BASE_URL: ${BI_ANALYST_LLM_BASE_URL:-}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 5s

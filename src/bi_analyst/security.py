@@ -6,6 +6,7 @@ import copy
 import hashlib
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
@@ -91,6 +92,95 @@ class PayloadBuilder:
                 )
             }
 
+    def tokenize_question(self, question: str) -> str:
+        """Replace dataset dimension label mentions with opaque Dimension:vN tokens."""
+        normalized_question = unicodedata.normalize("NFC", question)
+        multi_index: dict[str, list[tuple[str, str, str]]] = {}
+        single_index: dict[str, list[tuple[str, str, str]]] = {}
+        distinct_labels: dict[tuple[bool, str], str] = {}
+
+        for dimension, mapping in self.labels.items():
+            for raw_label, token in mapping.items():
+                if not isinstance(raw_label, str) or not raw_label:
+                    continue
+                label = unicodedata.normalize("NFC", raw_label)
+                if len(label) == 1:
+                    single_index.setdefault(label, []).append((dimension, label, token))
+                    distinct_labels[(True, label)] = label
+                else:
+                    label_cf = label.casefold()
+                    multi_index.setdefault(label_cf, []).append((dimension, label, token))
+                    distinct_labels.setdefault((False, label_cf), label)
+
+        if not distinct_labels:
+            return normalized_question
+
+        sorted_entries = sorted(
+            distinct_labels.items(),
+            key=lambda item: (-len(item[1]), item[0][0], item[1]),
+        )
+        alternatives: list[str] = []
+        for (is_single, _key), label in sorted_entries:
+            escaped = re.escape(label)
+            alternatives.append(escaped if is_single else f"(?i:{escaped})")
+
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(alternatives) + r")(?!\w)")
+
+        def _preceding_dimension(prefix: str, candidate_dims: list[str]) -> str | None:
+            for dim in sorted(candidate_dims, key=lambda d: (-len(d), d)):
+                dim_pattern = rf"(?i)(?:^|(?<!\w)){re.escape(dim)}[:\s]+$"
+                if re.search(dim_pattern, prefix):
+                    return dim
+            return None
+
+        def _replace(match: re.Match[str]) -> str:
+            matched_text = match.group(0)
+            prefix = normalized_question[: match.start()]
+            suffix = normalized_question[match.end() :]
+
+            if len(matched_text) == 1:
+                candidates = single_index.get(matched_text, [])
+            else:
+                candidates = multi_index.get(matched_text.casefold(), [])
+
+            if not candidates:
+                return matched_text
+
+            candidate_dims = list(dict.fromkeys(dim for dim, _lbl, _tok in candidates))
+            qualified_dim = _preceding_dimension(prefix, candidate_dims)
+
+            if (
+                matched_text == "A"
+                and qualified_dim is None
+                and re.match(r"^\s+[a-z]", suffix)
+            ):
+                return matched_text
+
+            if len(candidate_dims) > 1:
+                if qualified_dim is None:
+                    raise BIError(
+                        "AMBIGUOUS_LABEL_MENTION",
+                        "Question mentions a label shared across multiple dimensions; specify the dimension or filter explicitly.",
+                    )
+                filtered = [item for item in candidates if item[0] == qualified_dim]
+            else:
+                filtered = candidates
+
+            if len(filtered) > 1:
+                exact = [item for item in filtered if item[1] == matched_text]
+                if len(exact) == 1:
+                    filtered = exact
+                else:
+                    raise BIError(
+                        "AMBIGUOUS_LABEL_MENTION",
+                        "Question mentions a label shared across multiple dimensions; specify the dimension or filter explicitly.",
+                    )
+
+            dimension, _label, token = filtered[0]
+            return f"{dimension}:{token}"
+
+        return pattern.sub(_replace, normalized_question)
+
     def authorize_cloud(self):
         p = self.policy
         if p.mode == "demo_cloud":
@@ -159,6 +249,7 @@ class PayloadBuilder:
                     "SENSITIVE_TEXT",
                     "Question contains potentially sensitive content; redact it locally.",
                 )
+            self.tokenize_question(self.request.question)
             if p.external_llm_enabled:
                 if not p.approved_endpoint or not p.approved_endpoint.startswith("https://"):
                     raise BIError("ENDPOINT_DENIED", "No approved HTTPS provider endpoint.")
@@ -212,8 +303,18 @@ class PayloadBuilder:
                         "ENDPOINT_DENIED",
                         "Provider endpoint is not approved by the active policy.",
                     )
-                if not isinstance(model, str) or not model.strip() or len(model) > 100:
+                if not isinstance(model, str) or not model.strip():
                     raise BIError("MODEL_REQUIRED", "Choose an explicit API model before running.")
+                if FORBIDDEN_TEXT.search(model):
+                    raise BIError(
+                        "SENSITIVE_TEXT",
+                        "Model identifier contains potentially sensitive content.",
+                    )
+                if len(model) > 100 or any(
+                    ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in model
+                ):
+                    raise BIError("MODEL_REQUIRED", "Choose an explicit API model before running.")
+            self.tokenize_question(self.request.question)
             self.interactive_question_authorized = True
             self._interactive_binding = (endpoint, stage, model)
             return
@@ -381,16 +482,17 @@ class PayloadBuilder:
     ) -> dict:
         self.authorize_cloud()
         request = self.request
-        question = (
+        raw_question = (
             request.question
             if self.policy.allow_question
             else "Investigate the change in the selected metric between the specified periods."
         )
-        if FORBIDDEN_TEXT.search(question):
+        if FORBIDDEN_TEXT.search(raw_question):
             raise BIError(
                 "SENSITIVE_TEXT",
                 "Question contains potentially sensitive content; redact it locally.",
             )
+        question = raw_question
         if self.policy.allow_question:
             if self.policy.mode == "interactive_agent":
                 if not self.interactive_question_authorized or self._interactive_binding is None:
@@ -403,6 +505,7 @@ class PayloadBuilder:
                 self.authorize_reviewed_evaluation(
                     endpoint=endpoint, stage=stage, model=model
                 )
+                question = self.tokenize_question(request.question)
             else:
                 profile = self.reviewed_question_profile
                 if not self.reviewed_question_authorized or profile is None:

@@ -40,10 +40,10 @@ Turn the CLI-only bounded BI agent into an interactive **FastAPI microservice + 
 5. Docker smoke test passes on `127.0.0.1:8030` and `127.0.0.1:8501`.
 
 ## Handoff
-- Branch / worktree / code HEAD: feat/innotech-interactive-agent / root checkout / B3 committed
-- Xong / đang dở (file:hàm): W0, B1, B2, B3a (ui.py:_render_interactive_agent_tab, tests/test_ui.py), B3b (Dockerfile, compose.yaml, .env.example, README.md) complete; launching parallel B4 reviewers next
-- Lệnh check gần nhất + kết quả: ruff check . (0 errors); full pytest (499 passed in 770.33s); integrated Docker smoke passed on 127.0.0.1:8030 + 127.0.0.1:8501 -> docker compose down
-- Quyết định đã chốt / hướng đã fail: Tab 2 isolated under agent_* state with zero st.metric calls; Dockerfile non-root appuser + STREAMLIT_BROWSER_SERVER_ADDRESS=localhost; ports 8030:8000 & 8501:8501
-- Số vòng review & debug đã dùng: 0 review rounds, 1 debug round (W0 Windows MAX_PATH temp prefix)
-- Họ model đã viết code: Gemini (gemini-pro-orchestrator W0, gemini-4-neon xhigh B1/B2/B3a) + Claude (claude-sonnet-5-5 high B3b)
-- Bước kế tiếp (chỉ 1): Execute parallel B4 Read-Only reviews (codex/gpt-6.2-astra xhigh + claudeAgent/claude-opus-5-5 high)
+- Branch / worktree / code HEAD: feat/innotech-interactive-agent / root checkout / B4 Round 1 fixes committed
+- Xong / đang dở (file:hàm): Resolved all Round 1 P0/P1 findings (F1 provider allowlist + question label tokenization + RunBudgetLedger, F2 api.py concurrency/typed traces + ui.py UX/local label bridge, F3 .dockerignore + README/.env.example + compose.yaml); launching Round 2 Re-audit
+- Lệnh check gần nhất + kết quả: ruff check . (0 errors); full pytest (515 passed in 1028.01s); Docker smoke passed on 127.0.0.1:8030 + 127.0.0.1:8501 (403 ENDPOINT_DENIED + 3 Replay traces) -> docker compose down
+- Quyết định đã chốt / hướng đã fail: Fixed server-approved provider allowlist (openai/groq/gemini/custom) with 1:1 key binding; typed-only public trace prose; per-run RunBudgetLedger & lock
+- Số vòng review và debug đã dùng: 1 review round completed (launching Round 2 re-audit), 1 debug round (W0 MAX_PATH temp)
+- Họ model đã viết code: Gemini (gemini-pro-orchestrator W0, gemini-4-neon xhigh B1/B2/B3a/F1/F2) + Claude (claude-sonnet-5-5 high B3b/F3)
+- Bước kế tiếp (chỉ 1): Execute parallel Round 2 Re-audit (codex/gpt-6.2-astra xhigh + claudeAgent/claude-opus-5-5 high) to confirm all Round 1 P0/P1 resolved

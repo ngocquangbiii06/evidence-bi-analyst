@@ -1,0 +1,36 @@
+# Deny by default. The build context holds only what the Dockerfile copies.
+*
+
+!pyproject.toml
+!requirements.lock
+!README.md
+!app.py
+!.streamlit/
+.streamlit/*
+!.streamlit/config.toml
+!src/
+!src/**
+!examples/
+!examples/**
+
+# Re-deny secrets, credentials and caches inside the allowed trees. Keep these
+# rules last: the last matching pattern wins.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/credentials.json
+**/auth.json
+**/secrets.toml
+**/live_config.json
+**/live_config.m5_*.json
+**/live_config*.json
+!examples/evaluation/live_config.example.json
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/*.log
+**/*.tmp
+**/*.zip

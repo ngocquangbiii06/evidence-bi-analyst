@@ -47,7 +47,7 @@ REPLAY_SCENARIOS: list[dict[str, str]] = [
 ]
 
 _REPLAY_SCENARIO_IDS = frozenset(item["id"] for item in REPLAY_SCENARIOS)
-_HYPOTHESIS_KEYWORDS = ("north", "h1", "hypothesis", "giả thuyết")
+_HYPOTHESIS_KEYWORDS = ("north", "region:v0", "h1", "hypothesis", "giả thuyết")
 
 
 class ReplayAdapter:

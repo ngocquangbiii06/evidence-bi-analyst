@@ -34,12 +34,15 @@ CSV ─► profile + human-confirmed semantics ─► bounded agent ─► 3 det
 
 | Check | Result |
 |---|---|
-| Automated tests | 440 passed, 2 skipped (Windows symlink privilege) |
+| Automated tests, V1 baseline | 440 passed, 2 skipped (Windows symlink privilege); interactive agent, FastAPI and Trace UI tests are added on top |
 | Live LLM evaluation (OpenAI API, fixed budget cap) | tool choice 81/81 · tool numbers 276/276 · required abstention 6/6 · unsupported claims 0/81 |
 | Measured LLM cost of that evaluation | about $0.03 (cap $4.50) |
 | Power BI vs Python reconciliation | 7/7 DAX contexts, 35 values |
 
-The test count is the V1 final baseline; the interactive agent and API tests come on top of it. The
+The test count is the V1 final baseline, not a total for this branch: the branch adds
+[`tests/test_interactive_agent.py`](tests/test_interactive_agent.py),
+[`tests/test_api.py`](tests/test_api.py) and Trace UI cases in
+[`tests/test_ui.py`](tests/test_ui.py). The
 live evaluation ran the OpenAI Responses API agent from the CLI harness on a small synthetic
 scenario set. It shows the guardrails hold on those cases, not that the agent is correct in general,
 and it does not cover the newer OpenAI-compatible live adapter used by the API. Details and hashes:
@@ -51,7 +54,7 @@ and it does not cover the newer OpenAI-compatible live adapter used by the API. 
 |---|---|---|---|---|
 | Deterministic Python pipeline | `deterministic` | Fixed Python workflow | none | none |
 | Interactive AI Agent, Offline Replay | `agent_replay` | Scripted deterministic adapter with 3 traces | none | none |
-| Interactive AI Agent, Live (opt-in) | `agent_live` | An LLM over an OpenAI-compatible HTTPS API (OpenAI, Groq, Gemini-compatible) | required | to the one approved endpoint |
+| Interactive AI Agent, Live (opt-in) | `agent_live` | An LLM over an OpenAI-compatible HTTPS API (allowlisted providers, mock-tested) | required | to the one approved endpoint |
 
 Replay is not a model and is not presented as one: it is a scripted stand-in that goes through the
 real `AgentRunner`, the real tools, the real hypothesis ledger and the real validator. The three
@@ -63,7 +66,7 @@ traces are:
 | `hypothesis_revision` | Hypothesis `H1` (North moved most) is contradicted by computed evidence and replaced by `H2` | `H1` contradicted; `H2` supersedes `H1` and is supported |
 | `causal_abstention` | An English / Vietnamese "why" question | `ABSTAINED` (`unsupported_causal`), 0 findings accepted |
 
-## 60-second Docker Compose demo
+## Docker Compose demo (~60s after first build)
 
 Needs Docker with Compose v2. The first build downloads the base image and Python packages, so it
 takes longer than later starts. No `.env` file and no API key are required.
@@ -162,27 +165,48 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 # Edit .env: fill in one provider key. Never commit this file.
 docker compose up -d
 
-$create = @{ policy_mode = "interactive_agent"; enable_live = $true
+$create = @{ policy_mode = "interactive_agent"; enable_live = $true; provider_id = "openai"
              base_url = "https://api.openai.com/v1"; max_cost_usd = 0.10 } | ConvertTo-Json
 $live = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8030/v1/demo/runs" -ContentType "application/json" -Body $create
 
-$ask = @{ mode = "agent_live"; model = "<model-id>"; api_key_env = "OPENAI_API_KEY"
+$ask = @{ mode = "agent_live"; provider_id = "openai"; model = "<model-id>"; api_key_env = "OPENAI_API_KEY"
           question = "What changed in revenue between January and February?" } | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8030/v1/runs/$($live.run_id)/ask" -ContentType "application/json" -Body $ask
 ```
 
-| Provider | `base_url` | `api_key_env` |
+| `provider_id` | `base_url` | `api_key_env` |
 |---|---|---|
-| OpenAI | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
-| Groq | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
-| Gemini (OpenAI-compatible) | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
+| `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
+| `custom` | the server's `BI_ANALYST_LLM_BASE_URL` | `BI_ANALYST_API_KEY` |
+
+Each allowlisted provider (`openai` -> `OPENAI_API_KEY`, `groq` -> `GROQ_API_KEY`, `gemini` ->
+`GEMINI_API_KEY`, plus the optional server-configured `BI_ANALYST_LLM_BASE_URL` ->
+`BI_ANALYST_API_KEY`) is strictly bound 1:1 to its own credential variable, with zero cross-provider
+fallback. Unapproved URLs or mismatched key variables fail closed with `403 ENDPOINT_DENIED`, and
+missing credentials return `400 API_KEY_MISSING`.
+
+The `custom` provider is optional and is set up by the server operator, not by the API caller. Set
+both variables in the API process before it starts, then use `provider_id = "custom"`,
+`api_key_env = "BI_ANALYST_API_KEY"` and that same URL as `base_url`. [`compose.yaml`](compose.yaml)
+does not forward `BI_ANALYST_API_KEY`, so this example starts the API locally:
+
+```powershell
+$env:BI_ANALYST_LLM_BASE_URL = "https://llm.example.com/v1"   # your endpoint
+$env:BI_ANALYST_API_KEY = Read-Host "Custom endpoint key"
+.\.venv\Scripts\python.exe -m uvicorn bi_analyst.api:create_app --factory --host 127.0.0.1 --port 8030
+```
+
+Under Docker Compose, provider keys are passed only to the `api` container, so use Live mode through
+<http://127.0.0.1:8030/docs> or the requests above. The Streamlit `ui` container
+(`127.0.0.1:8501`) runs Replay and Deterministic modes offline and displays an explicit notice if
+Live mode is selected without keys in the UI container.
 
 The live adapter is covered by offline tests with a mocked HTTP transport; it has not been evaluated
-against these providers, and model support for forced tool calling varies. Configure only the key of
-the provider you call: if the variable named in `api_key_env` is empty, the adapter falls back to
-other configured keys. The cost cap is computed from the token rates in the run policy (defaults:
-$0.15 input, $0.60 output per million), not from your provider's price list. Under Compose, provider
-keys are passed to the API container only.
+against these providers, and model support for forced tool calling varies. The cost cap is computed
+from the token rates in the run policy (defaults: $0.15 input, $0.60 output per million), not from
+your provider's price list.
 
 ## Architecture & trust guarantees
 
@@ -192,9 +216,11 @@ keys are passed to the API container only.
 | Evidence is tamper-evident | Each tool result gets an `EV_...` ID derived from a hash of its content, dataset and contract revision. Edited or stale evidence no longer matches its ID. |
 | Four-gate finding validation | [`finding_validation.py`](src/bi_analyst/finding_validation.py) must pass `numerical`, `evidence_linkage`, `scope` and `interpretation` for a finding to be accepted. The API re-runs the check on accepted findings before returning them from `/ask`. |
 | No egress by default | The default data policy is `local_only`: no external LLM call, even when keys are present in the environment. The demo endpoint seeds an `interactive_agent` policy with external LLM disabled unless `enable_live` is set. |
-| Labels are tokenized before egress | In agent payloads, dimension values appear as opaque tokens (`v0`, `v1`, ...). Live mode still sends your question text as typed, plus aggregated numbers. |
+| Labels are tokenized before egress | In agent payloads, dimension values appear as opaque tokens (`v0`, `v1`, ...). Dimension labels named in your question are resolved locally to `<Dimension>:<token>` references (`Region:v0`); a label that is ambiguous across dimensions is rejected. Live mode still sends the rest of your question text, plus aggregated numbers. |
+| Credentials bound to one provider | `openai`, `groq`, `gemini` and the optional server-configured `custom` endpoint each read only their own key variable. There is no cross-provider fallback; an unapproved URL or mismatched variable fails closed. |
+| Model prose is not echoed | Public endpoints sanitize model-written trace prose, replacing it with typed step summaries. |
 | Sensitive-pattern blocking | `FORBIDDEN_TEXT` rejects email addresses, credential-shaped strings and key material in questions and outbound payloads. It is a pattern filter, not a full PII detector. |
-| Bounded agent loop | Interactive runs have finite model-call, tool-call, output-token and run-time limits; live runs also need a finite cost cap. |
+| Bounded agent loop | Interactive runs have finite model-call, tool-call, output-token and run-time limits; live runs also need a finite cost cap. A per-run `RunBudgetLedger` caps cumulative live calls and cost across repeated `/ask` requests. |
 | Self-correcting hypothesis ledger | The agent registers structured predictions and Python grades them against computed evidence (`supported_by_observation`, `contradicted`, `inconclusive`). A revision needs a new ID that supersedes the old one (`H1 -> H2`). A revision made after seeing the data is a corrected observation, not an independent test. |
 | Bilingual causal abstention | A deterministic EN / VI gate (`why`, `cause`, `tại sao`, `vì sao`, `nguyên nhân`, `lý do`) marks the goal `unsupported_causal`; descriptive evidence is collected but no root finding is accepted. |
 
@@ -203,7 +229,11 @@ Failure modes and their expected behavior are listed in
 
 ---
 
-## Business Question & Observed Findings
+## Power BI report dataset & observed findings (separate from Docker demo)
+
+These figures come from the synthetic dataset embedded in the Power BI report (revenue +60,000 VND).
+The Docker Compose demo seeds [`examples/sales.csv`](examples/sales.csv) instead (revenue
+1,000 -> 600 VND), so the two sets of numbers are not expected to match.
 
 > **Business Question**: Did observed Revenue change between the baseline period `2026-01-01` to `2026-02-01` and the comparison period `2026-02-01` to `2026-03-01`, and how do Region and Product segment movements account for that change?
 
@@ -250,6 +280,7 @@ Ruff, GitHub Actions.
 | [`src/bi_analyst/ui.py`](src/bi_analyst/ui.py) · [`app.py`](app.py) | Streamlit UI and launcher |
 | [`src/bi_analyst/bi.py`](src/bi_analyst/bi.py) | Power BI PBIP export |
 | [`Dockerfile`](Dockerfile) · [`compose.yaml`](compose.yaml) | Non-root image; API and UI services on loopback ports |
+| [`.dockerignore`](.dockerignore) | Deny-by-default build context; secret and cache files are excluded |
 | [`.env.example`](.env.example) | Optional live-mode settings, all keys empty |
 
 **Development note:** built with AI coding assistants under a written plan, with independent review
@@ -278,7 +309,7 @@ $env:TEMP = "$env:LOCALAPPDATA\Temp"; $env:TMP = "$env:LOCALAPPDATA\Temp"
 .\.venv\Scripts\ruff.exe check .
 ```
 
-*V1 baseline status (2026-10-02)*: **440 passed, 2 skipped** (Windows symlink privileges documented), **0 failed**. All Ruff checks passed.
+*V1 final baseline*: **440 passed, 2 skipped** (Windows symlink privileges documented), **0 failed**, all Ruff checks passed ([record](docs/RELEASE_EVIDENCE_INDEX.md)). On this branch `pytest -q` also runs the interactive agent, FastAPI and Trace UI tests (`test_interactive_agent.py`, `test_api.py`, `test_ui.py`), so its totals are higher than the baseline.
 
 ### 3. Launch the API (FastAPI)
 
@@ -296,7 +327,7 @@ $env:TEMP = "$env:LOCALAPPDATA\Temp"; $env:TMP = "$env:LOCALAPPDATA\Temp"
 
 - The causal-question gate is keyword-based: some rephrasings are not caught, and a few descriptive questions containing the same words are declined (fail-safe).
 - The live evaluation covers a small synthetic scenario set.
-- The API has no authentication, and a caller that creates a live run chooses the provider URL and the name of the key variable. Keep it bound to loopback; do not expose it to a network.
+- The API has no authentication: anyone who can reach it can create live runs against an allowlisted provider and spend its configured key. The budget ledger is per run, not a global spend limit. Keep the API bound to loopback; do not expose it to a network.
 - The Compose demo keeps runs in temporary container storage: `docker compose down` discards them, and the API and UI containers do not share runs.
 - On page 2 of the report, long table cells are truncated.
 

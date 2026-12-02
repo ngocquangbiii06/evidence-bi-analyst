@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -9,12 +10,17 @@ from bi_analyst import runtime as runtime_module
 from bi_analyst.analysis_finalizer import trusted_analysis_load_context
 from bi_analyst.analysis_store import ValidatedAnalysisStore
 from bi_analyst.analytics import Analytics
-from bi_analyst.contracts import DataPolicy
+from bi_analyst.contracts import BusinessContract, DataPolicy
+from bi_analyst.data import load_csv
 from bi_analyst.errors import BIError
 from bi_analyst.provider import (
     Action,
+    OpenAIAdapter,
     OpenAICompatibleAdapter,
     ReplayAdapter,
+    RunBudgetLedger,
+    available_live_providers,
+    resolve_live_provider,
     strict_schema,
 )
 from bi_analyst.replay_fixtures import REPLAY_SCENARIOS
@@ -679,6 +685,7 @@ def test_openai_compatible_adapter_error_mapping(
 def test_openai_compatible_adapter_init_validation_and_edge_cases(monkeypatch):
     monkeypatch.delenv("BI_ANALYST_LLM_MODEL", raising=False)
     monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    monkeypatch.delenv("BI_ANALYST_LLM_BASE_URL", raising=False)
 
     with pytest.raises(BIError) as model_error:
         OpenAICompatibleAdapter()
@@ -688,6 +695,10 @@ def test_openai_compatible_adapter_init_validation_and_edge_cases(monkeypatch):
         OpenAICompatibleAdapter("gpt-4o-mini", purpose="unknown_stage")
     assert stage_error.value.code == "STAGE_DENIED"
 
+    monkeypatch.setenv(
+        "BI_ANALYST_LLM_BASE_URL",
+        "https://api.example.test/v1/chat/completions/",
+    )
     adapter = OpenAICompatibleAdapter(
         "gpt-4o-mini",
         base_url="https://api.example.test/v1/chat/completions/",
@@ -720,11 +731,14 @@ def test_openai_compatible_adapter_init_validation_and_edge_cases(monkeypatch):
             )
         ),
     )
+    assert adapter.provider_id == "custom"
+    assert adapter.api_key_env == "BI_ANALYST_API_KEY"
     assert adapter.ENDPOINT == "https://api.example.test/v1/chat/completions"
     reply = adapter.invoke({"task": "test"}, strict_schema(Action), 100, 5.0)
     assert reply.input_tokens == 42
     assert reply.output_tokens == 11
 
+    monkeypatch.delenv("BI_ANALYST_LLM_BASE_URL", raising=False)
     oversized_adapter = OpenAICompatibleAdapter(
         "gpt-4o-mini",
         api_key="dummy-api-key-for-offline-test",
@@ -747,3 +761,390 @@ def test_openai_compatible_adapter_init_validation_and_edge_cases(monkeypatch):
     with pytest.raises(BIError) as timeout_error:
         timeout_adapter.invoke({"task": "test"}, strict_schema(Action), 100, 5.0)
     assert timeout_error.value.code == "PROVIDER_TRANSIENT"
+
+
+def test_unapproved_base_url_rejected_before_key_lookup_or_transport(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-api-key-for-offline-test")
+    monkeypatch.delenv("BI_ANALYST_LLM_BASE_URL", raising=False)
+
+    env_reads: list[str] = []
+    real_getenv = __import__("os").getenv
+
+    def tracking_getenv(name, default=None):
+        env_reads.append(name)
+        return real_getenv(name, default)
+
+    monkeypatch.setattr("bi_analyst.provider.os.getenv", tracking_getenv)
+
+    http_calls: list[httpx.Request] = []
+
+    def fail_transport(req: httpx.Request) -> httpx.Response:
+        http_calls.append(req)
+        raise AssertionError("Transport must not run for unapproved destination URLs.")
+
+    with pytest.raises(BIError) as error:
+        OpenAICompatibleAdapter(
+            "gpt-4o-mini",
+            base_url="https://evil.example/v1",
+            transport=httpx.MockTransport(fail_transport),
+        )
+    assert error.value.code == "ENDPOINT_DENIED"
+    assert "OPENAI_API_KEY" not in env_reads
+    assert http_calls == []
+
+    with pytest.raises(BIError) as unknown_provider_error:
+        resolve_live_provider("unknown-provider")
+    assert unknown_provider_error.value.code == "ENDPOINT_DENIED"
+
+    with pytest.raises(BIError) as mismatch_url_error:
+        resolve_live_provider("groq", base_url="https://api.openai.com/v1")
+    assert mismatch_url_error.value.code == "ENDPOINT_DENIED"
+
+    providers = available_live_providers()
+    assert set(providers) == {"openai", "groq", "gemini"}
+
+    monkeypatch.setenv("BI_ANALYST_LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    assert "custom" not in available_live_providers()
+
+    monkeypatch.setenv("BI_ANALYST_LLM_BASE_URL", "https://custom.gateway.example/v1/")
+    providers_with_custom = available_live_providers()
+    assert "custom" in providers_with_custom
+    assert providers_with_custom["custom"]["endpoint"] == (
+        "https://custom.gateway.example/v1/chat/completions"
+    )
+    assert providers_with_custom["custom"]["api_key_env"] == "BI_ANALYST_API_KEY"
+    assert resolve_live_provider()["id"] == "custom"
+
+
+def test_mismatched_api_key_env_and_zero_cross_provider_key_fallback(monkeypatch):
+    monkeypatch.delenv("BI_ANALYST_LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-api-key-for-offline-test")
+    monkeypatch.setenv("BI_ANALYST_API_KEY", "dummy-api-key-for-offline-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-api-key-for-offline-test")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
+    http_calls: list[httpx.Request] = []
+
+    def fail_transport(req: httpx.Request) -> httpx.Response:
+        http_calls.append(req)
+        raise AssertionError("Transport must not run on credential mismatch or missing provider key.")
+
+    with pytest.raises(BIError) as mismatch_error:
+        OpenAICompatibleAdapter(
+            "llama-3.3-70b-versatile",
+            provider_id="groq",
+            api_key_env="OPENAI_API_KEY",
+            transport=httpx.MockTransport(fail_transport),
+        )
+    assert mismatch_error.value.code == "ENDPOINT_DENIED"
+    assert http_calls == []
+
+    groq_adapter = OpenAICompatibleAdapter(
+        "llama-3.3-70b-versatile",
+        provider_id="groq",
+        transport=httpx.MockTransport(fail_transport),
+    )
+    assert groq_adapter.api_key_env == "GROQ_API_KEY"
+    with pytest.raises(BIError) as missing_key_error:
+        groq_adapter.invoke({"task": "test"}, strict_schema(Action), 100, 5.0)
+    assert missing_key_error.value.code == "API_KEY_MISSING"
+    assert "GROQ_API_KEY" in missing_key_error.value.message
+    assert http_calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    [
+        "leak@example.test",
+        "Bearer redact_token_1234",
+    ],
+)
+def test_model_identifier_forbidden_text_rejected_before_key_or_transport(
+    monkeypatch, bad_model
+):
+    monkeypatch.delenv("BI_ANALYST_LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-api-key-for-offline-test")
+
+    env_reads: list[str] = []
+    real_getenv = __import__("os").getenv
+
+    def tracking_getenv(name, default=None):
+        env_reads.append(name)
+        return real_getenv(name, default)
+
+    monkeypatch.setattr("bi_analyst.provider.os.getenv", tracking_getenv)
+
+    http_calls: list[httpx.Request] = []
+
+    def fail_transport(req: httpx.Request) -> httpx.Response:
+        http_calls.append(req)
+        raise AssertionError("Transport must not run when model contains sensitive text.")
+
+    with pytest.raises(BIError) as compat_error:
+        OpenAICompatibleAdapter(
+            bad_model,
+            provider_id="openai",
+            transport=httpx.MockTransport(fail_transport),
+        )
+    assert compat_error.value.code == "SENSITIVE_TEXT"
+
+    with pytest.raises(BIError) as openai_error:
+        OpenAIAdapter(
+            bad_model,
+            transport=httpx.MockTransport(fail_transport),
+        )
+    assert openai_error.value.code == "SENSITIVE_TEXT"
+
+    assert "OPENAI_API_KEY" not in env_reads
+    assert http_calls == []
+
+    for ws_model in ("gpt-4o mini", "gpt-4o-mini\n"):
+        with pytest.raises(BIError) as compat_ws:
+            OpenAICompatibleAdapter(ws_model)
+        assert compat_ws.value.code == "MODEL_REQUIRED"
+        with pytest.raises(BIError) as openai_ws:
+            OpenAIAdapter(ws_model)
+        assert openai_ws.value.code == "MODEL_REQUIRED"
+
+
+def test_interactive_question_label_tokenization_and_ambiguity_rejection(
+    tmp_path, dataset, contract, request_spec
+):
+    engine = Analytics(dataset, contract)
+    policy = build_interactive_policy(dataset.sha256, contract, live=False)
+
+    # Hypothesis scenario naming "North" replaces raw label with Region:v0
+    hyp_scenario = next(item for item in REPLAY_SCENARIOS if item["id"] == "hypothesis_revision")
+    hyp_request = request_spec.model_copy(update={"question": hyp_scenario["question"]})
+    hyp_builder = PayloadBuilder(engine, hyp_request, policy)
+    hyp_builder.authorize_cloud()
+    hyp_builder.authorize_reviewed_evaluation(
+        endpoint=None, stage="analysis", model="deterministic-replay-v1"
+    )
+    hyp_payload = hyp_builder.build([])
+    assert "Region:v0" in hyp_payload["task"]
+    assert "North" not in json.dumps(hyp_payload)
+
+    # Causal scenario naming "South" replaces raw label with Region:v1
+    causal_scenario = next(item for item in REPLAY_SCENARIOS if item["id"] == "causal_abstention")
+    causal_request = request_spec.model_copy(update={"question": causal_scenario["question"]})
+    causal_builder = PayloadBuilder(engine, causal_request, policy)
+    causal_builder.authorize_cloud()
+    causal_builder.authorize_reviewed_evaluation(
+        endpoint=None, stage="analysis", model="deterministic-replay-v1"
+    )
+    causal_payload = causal_builder.build([])
+    assert "Region:v1" in causal_payload["task"]
+    assert "South" not in json.dumps(causal_payload)
+
+    # English indefinite article "A revenue comparison" stays intact, while "Product A" tokenizes
+    article_request = request_spec.model_copy(
+        update={"question": "A revenue comparison between January and February"}
+    )
+    article_builder = PayloadBuilder(engine, article_request, policy)
+    article_builder.authorize_cloud()
+    article_builder.authorize_reviewed_evaluation(
+        endpoint=None, stage="analysis", model="deterministic-replay-v1"
+    )
+    article_payload = article_builder.build([])
+    assert article_payload["task"] == "A revenue comparison between January and February"
+
+    product_a_request = request_spec.model_copy(
+        update={"question": "What changed for Product A between January and February?"}
+    )
+    product_a_builder = PayloadBuilder(engine, product_a_request, policy)
+    product_a_builder.authorize_cloud()
+    product_a_builder.authorize_reviewed_evaluation(
+        endpoint=None, stage="analysis", model="deterministic-replay-v1"
+    )
+    product_a_payload = product_a_builder.build([])
+    assert "Product:v0" in product_a_payload["task"]
+
+    # ReplayAdapter(None) still routes tokenized "Did North drive..." via "region:v0"
+    auto_store = RunStore(tmp_path / "auto-route-north-tokenized")
+    auto_run_id = ingest_run(EXAMPLES / "sales.csv", contract, policy, auto_store)
+    auto_report = AgentRunner(auto_store, ReplayAdapter(None)).run(auto_run_id, hyp_request)
+    assert auto_report["status"] == "COMPLETED"
+    assert {p["prediction_id"] for p in auto_report["predictions"]} == {"H1", "H2"}
+
+    # Shared label across multiple dimensions raises AMBIGUOUS_LABEL_MENTION unless qualified
+    shared_csv = tmp_path / "shared-labels.csv"
+    shared_csv.write_text(
+        "LineID,OrderID,OrderDate,CustomerID,Region,Channel,Revenue\n"
+        "R1,O1,2026-01-05,C1,Direct,Direct,100\n"
+        "R2,O2,2026-01-10,C2,North,Partner,200\n"
+        "R3,O3,2026-02-05,C1,Direct,Direct,150\n"
+        "R4,O4,2026-02-10,C2,North,Partner,180\n",
+        encoding="utf-8",
+    )
+    shared_dataset = load_csv(shared_csv, DataPolicy())
+    shared_contract = BusinessContract.model_validate(
+        contract.model_dump(mode="json")
+        | {"dimensions": {"Region": "Region", "Channel": "Channel"}}
+    )
+    shared_policy = build_interactive_policy(shared_dataset.sha256, shared_contract, live=False)
+    shared_engine = Analytics(shared_dataset, shared_contract)
+
+    ambiguous_request = request_spec.model_copy(
+        update={
+            "question": "How much did Direct change between January and February?",
+            "dimensions": ["Region", "Channel"],
+        }
+    )
+    ambiguous_builder = PayloadBuilder(shared_engine, ambiguous_request, shared_policy)
+    with pytest.raises(BIError) as cloud_err:
+        ambiguous_builder.authorize_cloud()
+    assert cloud_err.value.code == "AMBIGUOUS_LABEL_MENTION"
+
+    with pytest.raises(BIError) as eval_err:
+        ambiguous_builder.authorize_reviewed_evaluation(
+            endpoint=None, stage="analysis", model="deterministic-replay-v1"
+        )
+    assert eval_err.value.code == "AMBIGUOUS_LABEL_MENTION"
+
+    qualified_request = request_spec.model_copy(
+        update={
+            "question": "How much did Channel Direct change between January and February?",
+            "dimensions": ["Region", "Channel"],
+        }
+    )
+    qualified_builder = PayloadBuilder(shared_engine, qualified_request, shared_policy)
+    qualified_builder.authorize_cloud()
+    qualified_builder.authorize_reviewed_evaluation(
+        endpoint=None, stage="analysis", model="deterministic-replay-v1"
+    )
+    qualified_payload = qualified_builder.build([])
+    assert "Channel:v0" in qualified_payload["task"]
+    assert "Direct" not in json.dumps(qualified_payload)
+
+
+def test_run_budget_ledger_enforces_cumulative_call_and_cost_caps_across_adapters(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("BI_ANALYST_LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-api-key-for-offline-test")
+
+    # 1) Cumulative max_model_calls across separate Adapter instances sharing one ledger path
+    calls_ledger_path = tmp_path / "run-calls" / "live_budget_ledger.json"
+    http_calls = 0
+
+    def ok_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return _chat_completion_response(
+            Action(kind="tool", tool="compare_periods", reason="budget check"),
+            prompt_tokens=200,
+            completion_tokens=50,
+        )
+
+    for expected_calls in (1, 2):
+        ledger = RunBudgetLedger.open_or_create(
+            calls_ledger_path,
+            max_model_calls=2,
+            max_cost_usd=1.0,
+            input_usd_per_million=0.5,
+            output_usd_per_million=1.5,
+        )
+        adapter = OpenAICompatibleAdapter(
+            "gpt-4o-mini",
+            provider_id="openai",
+            transport=httpx.MockTransport(ok_handler),
+            budget_ledger=ledger,
+        )
+        reply = adapter.invoke({"task": "check"}, strict_schema(Action), 100, 5.0)
+        assert reply.input_tokens == 200
+        assert ledger.calls_used == expected_calls
+
+    assert http_calls == 2
+    reloaded_state = json.loads(calls_ledger_path.read_text(encoding="utf-8"))
+    assert reloaded_state["schema_version"] == "run-budget-v1"
+    assert reloaded_state["calls_used"] == 2
+    assert Decimal(reloaded_state["actual_cost_usd"]) == Decimal("0.00035")
+    assert Decimal(reloaded_state["reserved_cost_usd"]) == Decimal("0.00035")
+
+    # Third call across a fresh adapter instance is blocked BEFORE transport
+    ledger3 = RunBudgetLedger.open_or_create(
+        calls_ledger_path,
+        max_model_calls=2,
+        max_cost_usd=1.0,
+        input_usd_per_million=0.5,
+        output_usd_per_million=1.5,
+    )
+    adapter3 = OpenAICompatibleAdapter(
+        "gpt-4o-mini",
+        provider_id="openai",
+        transport=httpx.MockTransport(ok_handler),
+        budget_ledger=ledger3,
+    )
+    with pytest.raises(BIError) as call_cap_err:
+        adapter3.invoke({"task": "check"}, strict_schema(Action), 100, 5.0)
+    assert call_cap_err.value.code == "BUDGET_EXHAUSTED"
+    assert http_calls == 2
+
+    # Silently raising max_model_calls or max_cost_usd on an existing ledger is rejected
+    with pytest.raises(BIError) as raised_calls_err:
+        RunBudgetLedger.open_or_create(
+            calls_ledger_path,
+            max_model_calls=10,
+            max_cost_usd=1.0,
+            input_usd_per_million=0.5,
+            output_usd_per_million=1.5,
+        )
+    assert raised_calls_err.value.code == "POLICY_CHANGED"
+
+    with pytest.raises(BIError) as raised_cost_err:
+        RunBudgetLedger.open_or_create(
+            calls_ledger_path,
+            max_model_calls=2,
+            max_cost_usd=5.0,
+            input_usd_per_million=0.5,
+            output_usd_per_million=1.5,
+        )
+    assert raised_cost_err.value.code == "POLICY_CHANGED"
+
+    # 2) Cumulative max_cost_usd enforced across adapters (even after failed/unreconciled call)
+    cost_ledger_path = tmp_path / "run-cost" / "live_budget_ledger.json"
+    cost_http_calls = 0
+
+    def fail_500_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal cost_http_calls
+        cost_http_calls += 1
+        return httpx.Response(500, json={"error": "server error"})
+
+    cost_ledger_1 = RunBudgetLedger.open_or_create(
+        cost_ledger_path,
+        max_model_calls=10,
+        max_cost_usd=0.02,
+        input_usd_per_million=1.0,
+        output_usd_per_million=100.0,
+    )
+    cost_adapter_1 = OpenAICompatibleAdapter(
+        "gpt-4o-mini",
+        provider_id="openai",
+        transport=httpx.MockTransport(fail_500_handler),
+        budget_ledger=cost_ledger_1,
+    )
+    # Worst case for 100 output tokens at $100/M is ~$0.01 + input bytes (~$0.008) <= $0.02
+    with pytest.raises(BIError) as transient_err:
+        cost_adapter_1.invoke({"task": "check"}, strict_schema(Action), 100, 5.0)
+    assert transient_err.value.code == "PROVIDER_TRANSIENT"
+    assert cost_http_calls == 1
+
+    # Second call with a fresh adapter instance sees the cumulative reservation and aborts
+    cost_ledger_2 = RunBudgetLedger.open_or_create(
+        cost_ledger_path,
+        max_model_calls=10,
+        max_cost_usd=0.02,
+        input_usd_per_million=1.0,
+        output_usd_per_million=100.0,
+    )
+    cost_adapter_2 = OpenAICompatibleAdapter(
+        "gpt-4o-mini",
+        provider_id="openai",
+        transport=httpx.MockTransport(fail_500_handler),
+        budget_ledger=cost_ledger_2,
+    )
+    with pytest.raises(BIError) as cost_cap_err:
+        cost_adapter_2.invoke({"task": "check"}, strict_schema(Action), 100, 5.0)
+    assert cost_cap_err.value.code == "BUDGET_EXHAUSTED"
+    assert cost_http_calls == 1
