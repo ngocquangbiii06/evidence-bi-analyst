@@ -1148,3 +1148,90 @@ def test_run_budget_ledger_enforces_cumulative_call_and_cost_caps_across_adapter
         cost_adapter_2.invoke({"task": "check"}, strict_schema(Action), 100, 5.0)
     assert cost_cap_err.value.code == "BUDGET_EXHAUSTED"
     assert cost_http_calls == 1
+
+
+def test_question_tokenizer_handles_compare_a_with_b_and_multidim_a(
+    tmp_path, dataset, contract, request_spec
+):
+    engine = Analytics(dataset, contract)
+    policy = build_interactive_policy(dataset.sha256, contract, live=False)
+
+    for raw_q, expected_task in (
+        ("Compare A with B.", "Compare Product:v0 with Product:v1."),
+        ("A vs B revenue", "Product:v0 vs Product:v1 revenue"),
+    ):
+        req = request_spec.model_copy(update={"question": raw_q})
+        builder = PayloadBuilder(engine, req, policy)
+        builder.authorize_cloud()
+        builder.authorize_reviewed_evaluation(
+            endpoint=None, stage="analysis", model="deterministic-replay-v1"
+        )
+        payload = builder.build([])
+        assert payload["task"] == expected_task
+
+    # Shared single-character label "A" across two dimensions still raises AMBIGUOUS_LABEL_MENTION
+    shared_a_csv = tmp_path / "shared-a.csv"
+    shared_a_csv.write_text(
+        "LineID,OrderID,OrderDate,CustomerID,Region,Product,Revenue\n"
+        "R1,O1,2026-01-05,C1,A,A,100\n"
+        "R2,O2,2026-01-10,C2,B,B,200\n"
+        "R3,O3,2026-02-05,C1,A,A,150\n"
+        "R4,O4,2026-02-10,C2,B,B,180\n",
+        encoding="utf-8",
+    )
+    shared_dataset = load_csv(shared_a_csv, DataPolicy())
+    shared_policy = build_interactive_policy(shared_dataset.sha256, contract, live=False)
+    shared_engine = Analytics(shared_dataset, contract)
+
+    for ambig_q in (
+        "A revenue comparison between January and February",
+        "Compare A with B.",
+    ):
+        ambig_req = request_spec.model_copy(
+            update={"question": ambig_q, "dimensions": ["Region", "Product"]}
+        )
+        ambig_builder = PayloadBuilder(shared_engine, ambig_req, shared_policy)
+        with pytest.raises(BIError) as err:
+            ambig_builder.authorize_cloud()
+        assert err.value.code == "AMBIGUOUS_LABEL_MENTION"
+
+
+def test_custom_base_url_forbidden_text_rejected_before_key_lookup(monkeypatch):
+    monkeypatch.setenv("BI_ANALYST_LLM_BASE_URL", "https://llm.example.com/leak@example.test")
+    monkeypatch.setenv("BI_ANALYST_API_KEY", "dummy-api-key-for-offline-test")
+
+    key_reads: list[str] = []
+    real_getenv = __import__("os").getenv
+
+    def tracking_getenv(name, default=None):
+        if name == "BI_ANALYST_API_KEY":
+            key_reads.append(name)
+        return real_getenv(name, default)
+
+    monkeypatch.setattr("bi_analyst.provider.os.getenv", tracking_getenv)
+
+    with pytest.raises(BIError) as avail_err:
+        available_live_providers()
+    assert avail_err.value.code == "SENSITIVE_TEXT"
+
+    with pytest.raises(BIError) as resolve_err:
+        resolve_live_provider("custom")
+    assert resolve_err.value.code == "SENSITIVE_TEXT"
+
+    with pytest.raises(BIError) as arg_err:
+        resolve_live_provider(
+            api_key_env="BI_ANALYST_API_KEY",
+            base_url="https://api.openai.com/leak@example.test",
+        )
+    assert arg_err.value.code == "SENSITIVE_TEXT"
+
+    with pytest.raises(BIError) as adapter_err:
+        OpenAICompatibleAdapter(
+            "gpt-4o-mini",
+            provider_id="custom",
+            transport=httpx.MockTransport(
+                lambda _req: (_ for _ in ()).throw(AssertionError("Transport must not run"))
+            ),
+        )
+    assert adapter_err.value.code == "SENSITIVE_TEXT"
+    assert key_reads == []

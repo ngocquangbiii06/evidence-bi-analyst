@@ -9,12 +9,22 @@
 .streamlit/*
 !.streamlit/config.toml
 !src/
-!src/**
+!src/bi_analyst/
+!src/bi_analyst/*.py
 !examples/
-!examples/**
+!examples/*.csv
+!examples/*.json
+!examples/evaluation/
+!examples/evaluation/*.json
+!examples/evaluation/fixtures/
+!examples/evaluation/fixtures/*.csv
 
-# Re-deny secrets, credentials and caches inside the allowed trees. Keep these
-# rules last: the last matching pattern wins.
+# Re-deny secrets, credentials, hidden dot-paths and caches inside the allowed trees.
+# Keep these rules last: the last matching pattern wins.
+**/.*
+**/.*/**
+!.streamlit/
+!.streamlit/config.toml
 **/.env
 **/.env.*
 **/*.pem
@@ -29,8 +39,10 @@
 **/live_config*.json
 !examples/evaluation/live_config.example.json
 **/__pycache__/
+**/__pycache__/**
 **/*.py[cod]
 **/*.egg-info/
+**/*.egg-info/**
 **/*.log
 **/*.tmp
 **/*.zip

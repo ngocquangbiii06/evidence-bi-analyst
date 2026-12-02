@@ -149,13 +149,6 @@ class PayloadBuilder:
             candidate_dims = list(dict.fromkeys(dim for dim, _lbl, _tok in candidates))
             qualified_dim = _preceding_dimension(prefix, candidate_dims)
 
-            if (
-                matched_text == "A"
-                and qualified_dim is None
-                and re.match(r"^\s+[a-z]", suffix)
-            ):
-                return matched_text
-
             if len(candidate_dims) > 1:
                 if qualified_dim is None:
                     raise BIError(
@@ -175,6 +168,14 @@ class PayloadBuilder:
                         "AMBIGUOUS_LABEL_MENTION",
                         "Question mentions a label shared across multiple dimensions; specify the dimension or filter explicitly.",
                     )
+
+            if (
+                matched_text == "A"
+                and qualified_dim is None
+                and (match.start() == 0 or bool(re.search(r"[.?!]\s+$", prefix)))
+                and re.match(r"^\s+(?!(?:vs\.?|versus|with|and|or|to)\b)[a-z]", suffix)
+            ):
+                return matched_text
 
             dimension, _label, token = filtered[0]
             return f"{dimension}:{token}"

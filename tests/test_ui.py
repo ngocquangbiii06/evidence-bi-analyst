@@ -818,3 +818,36 @@ def test_agent_trace_steps_strip_model_prose_and_live_telemetry_preserves_none(m
     assert "$0.0000" not in telemetry_html
     assert "0 / 0" not in telemetry_html
     assert ">N/A<" in telemetry_html
+
+
+def test_interactive_agent_live_mode_sensitive_model_skips_key_lookup_and_blocks(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("BI_ANALYST_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("BI_ANALYST_POLICY", raising=False)
+    monkeypatch.delenv("BI_ANALYST_LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-api-key-for-offline-test")
+
+    app = AppTest.from_file(APP, default_timeout=45).run()
+    assert not app.exception
+    app.radio(key="agent_exec_mode").set_value(ui_module._AGENT_MODE_LIVE).run()
+    assert not app.exception
+
+    key_reads: list[str] = []
+    real_getenv = ui_module.os.getenv
+
+    def tracking_getenv(name, default=None):
+        if name == "OPENAI_API_KEY":
+            key_reads.append(name)
+        return real_getenv(name, default)
+
+    monkeypatch.setattr(ui_module.os, "getenv", tracking_getenv)
+
+    app.text_input(key="agent_live_model").set_value("leak@example.test").run()
+    assert not app.exception
+    assert key_reads == []
+
+    app.button(key="agent_launch_btn").click().run()
+    assert not app.exception
+    assert key_reads == []
+    assert any("SENSITIVE_TEXT" in item.value for item in app.error)

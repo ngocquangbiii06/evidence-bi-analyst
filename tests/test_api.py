@@ -1123,6 +1123,9 @@ def test_dockerignore_excludes_secrets_and_includes_required_runtime_files():
         ".env.local",
         "src/.env",
         "examples/.env.production",
+        "examples/.aws/credentials",
+        "src/.pytest_cache/v/cache/nodeids",
+        "src/bi_analyst/notes.txt",
         "server.key",
         "src/bi_analyst/private.key",
         "examples/nested/secret.key",
@@ -1130,6 +1133,7 @@ def test_dockerignore_excludes_secrets_and_includes_required_runtime_files():
         "src/credentials.json",
         "secrets.toml",
         ".streamlit/secrets.toml",
+        ".streamlit/.env",
         "live_config.json",
         "examples/evaluation/live_config.json",
         "examples/evaluation/live_config.m5_01.json",
@@ -1140,9 +1144,44 @@ def test_dockerignore_excludes_secrets_and_includes_required_runtime_files():
     must_include = [
         "src/bi_analyst/api.py",
         "examples/sales.csv",
+        "examples/business_config.json",
+        "examples/evaluation/acceptance_manifest.json",
         "examples/evaluation/live_config.example.json",
+        "examples/evaluation/fixtures/offsetting.csv",
         ".streamlit/config.toml",
     ]
     for path in must_include:
         assert not _is_dockerignored(rules, path), f"Expected .dockerignore to include {path}"
+
+
+def test_custom_base_url_sensitive_text_rejected_in_demo_and_ask(tmp_path, monkeypatch):
+    monkeypatch.setenv("BI_ANALYST_API_KEY", "dummy-api-key-for-offline-test")
+
+    app = create_app(runtime_dir=tmp_path / "runtime")
+    client = TestClient(app)
+
+    monkeypatch.setenv("BI_ANALYST_LLM_BASE_URL", "https://llm.example.com/v1")
+    seeded = client.post(
+        "/v1/demo/runs",
+        json={"policy_mode": "interactive_agent", "enable_live": True, "provider_id": "custom"},
+    )
+    assert seeded.status_code == 200
+    run_id = seeded.json()["run_id"]
+
+    monkeypatch.setenv("BI_ANALYST_LLM_BASE_URL", "https://llm.example.com/leak@example.test")
+    bad_demo = client.post(
+        "/v1/demo/runs",
+        json={"policy_mode": "interactive_agent", "enable_live": True, "provider_id": "custom"},
+    )
+    assert bad_demo.status_code == 422
+    assert bad_demo.json()["error"]["code"] == "SENSITIVE_TEXT"
+    assert "leak@example.test" not in bad_demo.text
+
+    bad_ask = client.post(
+        f"/v1/runs/{run_id}/ask",
+        json={"mode": "agent_live", "provider_id": "custom", "model": "gpt-4o-mini"},
+    )
+    assert bad_ask.status_code == 422
+    assert bad_ask.json()["error"]["code"] == "SENSITIVE_TEXT"
+    assert "leak@example.test" not in bad_ask.text
 

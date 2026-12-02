@@ -276,6 +276,11 @@ def _validate_https_base_url(raw: str) -> str:
             "ENDPOINT_DENIED",
             "Provider base URL must have a valid HTTPS host without userinfo.",
         )
+    if FORBIDDEN_TEXT.search(raw):
+        raise BIError(
+            "SENSITIVE_TEXT",
+            "Provider base URL contains potentially sensitive content.",
+        )
     return cleaned
 
 
@@ -339,6 +344,12 @@ def resolve_live_provider(
     api_key_env: str | None = None,
 ) -> dict[str, str]:
     """Resolve and strictly validate a live provider binding before any credential lookup."""
+    for candidate in (provider_id, api_key_env):
+        if isinstance(candidate, str) and FORBIDDEN_TEXT.search(candidate):
+            raise BIError(
+                "SENSITIVE_TEXT",
+                "Live provider configuration contains potentially sensitive content.",
+            )
     providers = available_live_providers()
     if provider_id is not None:
         spec = providers.get(provider_id)

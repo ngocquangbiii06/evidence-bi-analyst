@@ -1987,7 +1987,15 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
             "</div>",
             unsafe_allow_html=True,
         )
-        providers = available_live_providers()
+        try:
+            providers = available_live_providers()
+        except BIError as error:
+            _clear_agent_run_state()
+            safe_msg = _safe_ui_text(
+                error.message, fallback="Cấu hình nhà cung cấp Live không hợp lệ."
+            )
+            st.error(f"{error.code}: {safe_msg}")
+            return
         if (
             "agent_live_provider" in st.session_state
             and st.session_state["agent_live_provider"] not in providers
@@ -2021,7 +2029,18 @@ def _render_interactive_agent_tab(store: RunStore) -> None:
         st.caption(
             f"Endpoint: {selected_spec['endpoint']} · Credential Env Var: {selected_spec['api_key_env']}"
         )
-        if not os.getenv(selected_spec["api_key_env"], "").strip():
+        candidate_sensitive = [
+            live_model,
+            st.session_state.get("agent_question", ""),
+        ]
+        if (
+            not any(
+                FORBIDDEN_TEXT.search(text)
+                for text in candidate_sensitive
+                if isinstance(text, str)
+            )
+            and not os.getenv(selected_spec["api_key_env"], "").strip()
+        ):
             st.info(
                 f"Biến môi trường {selected_spec['api_key_env']} chưa được cấu hình trong tiến trình UI này. "
                 "Khi chạy bằng Docker Compose, chế độ Live nên được thực thi qua API tại "
