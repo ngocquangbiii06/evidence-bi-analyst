@@ -7,6 +7,7 @@ import json
 import re
 from datetime import date
 from typing import Any, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -89,11 +90,13 @@ class ParserConfig(Schema):
 class DataPolicy(Versioned):
     policy_id: str = Field(default="local-default", pattern=r"^[A-Za-z0-9_-]{1,64}$")
     revision: int = Field(default=1, ge=1)
-    mode: Literal["local_only", "demo_cloud", "restricted_cloud"] = "local_only"
+    mode: Literal["local_only", "demo_cloud", "restricted_cloud", "interactive_agent"] = (
+        "local_only"
+    )
     external_llm_enabled: bool = False
     dataset_class: Literal["unknown", "synthetic", "public", "confidential"] = "unknown"
     approved_dataset_hashes: list[str] = Field(default_factory=list)
-    approved_endpoint: Literal["https://api.openai.com/v1/responses"] | None = None
+    approved_endpoint: str | None = Field(default=None, max_length=512)
     approved_metrics: list[str] = Field(default_factory=list)
     approved_dimensions: list[str] = Field(default_factory=list)
     allow_question: bool = False
@@ -122,6 +125,29 @@ class DataPolicy(Versioned):
         if any(not re.fullmatch(r"[a-f0-9]{64}", value) for value in values):
             raise ValueError("Expected SHA256 dataset hashes.")
         return values
+
+    @field_validator("approved_endpoint")
+    @classmethod
+    def valid_endpoint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.startswith("https://") or any(ch.isspace() or ord(ch) < 32 for ch in value):
+            raise ValueError("Approved endpoint must be a valid HTTPS URL without whitespace.")
+        parsed = urlsplit(value)
+        try:
+            _ = parsed.port
+        except ValueError:
+            raise ValueError("Approved endpoint has an invalid port.") from None
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or "@" in parsed.netloc
+            or "\\" in parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("Approved endpoint must have a valid HTTPS host without userinfo.")
+        return value
 
 
 class AnalysisRequest(Schema):

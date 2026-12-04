@@ -16,3 +16,4 @@ examples/evaluation/scenarios.json text eol=lf
 examples/null_sales.csv text eol=lf
 examples/sales.csv text eol=lf
 tests/test_evaluation_scenarios.py text eol=lf
+.githooks/* text eol=lf
