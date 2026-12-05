@@ -208,6 +208,48 @@ against these providers, and model support for forced tool calling varies. The c
 from the token rates in the run policy (defaults: $0.15 input, $0.60 output per million), not from
 your provider's price list.
 
+## MCP server: use the tools from any MCP client
+
+The same three deterministic tools, plus `describe_dataset`, are available over the
+[Model Context Protocol](https://modelcontextprotocol.io) (stdio), so Claude Desktop, an IDE agent
+or another service can call them directly.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[mcp]"
+.\.venv\Scripts\bi-analyst-mcp.exe          # serves the bundled synthetic demo
+```
+
+The demo needs the repository's `examples/` folder, so install editable (`-e`) or set
+`BI_ANALYST_EXAMPLES_DIR`.
+
+Claude Desktop (`claude_desktop_config.json`), with the path to your checkout:
+
+```json
+{
+  "mcpServers": {
+    "evidence-bi-analyst": {
+      "command": "C:\\path\\to\\evidence-bi-analyst-public\\.venv\\Scripts\\bi-analyst-mcp.exe"
+    }
+  }
+}
+```
+
+Then ask, for example, "Compare Revenue for January and February 2026 by Region and cite the evidence IDs."
+
+| Property | How it holds |
+|---|---|
+| Read-only | Four tools, all annotated read-only and closed-world. No write, file, SQL or network tool. |
+| Same numbers as the agent | Each MCP result equals the direct `Analytics` call, including its `EV_...` evidence ID (tested). |
+| Data that may leave the machine | Results go to the client's model, usually a cloud LLM. The server refuses to start unless the data policy declares the dataset `synthetic` or `public` (a declaration by whoever writes the policy, not a check of the data), and refuses an unconfirmed contract. If `approved_dataset_hashes` is set, the CSV must match one of them. Labels are **not** tokenized here. |
+| Policy allowlists | Non-empty `approved_metrics` and `approved_dimensions` are enforced per call, including filter dimensions; an empty list allows all. |
+| Errors | Known failures return coded errors (`UNKNOWN_DIMENSION`, `INVALID_REQUEST`, ...); anything unexpected returns only "Error executing tool &lt;name&gt;". No stack traces or paths reach the client (tested). |
+
+Custom data: `bi-analyst-mcp --csv data.csv --contract contract.json --policy policy.json`.
+
+**Limit:** the client's model writes the final answer. The server tells it to cite evidence IDs
+and not to state causes, but the four-gate finding validation and the causal-abstention gate run
+only in this project's own agent loop, not in the client.
+
 ## Architecture & trust guarantees
 
 | Guarantee | How it is enforced |
@@ -275,6 +317,7 @@ Ruff, GitHub Actions.
 | [`src/bi_analyst/provider.py`](src/bi_analyst/provider.py) | Structured action schema and LLM adapters |
 | [`src/bi_analyst/replay_fixtures.py`](src/bi_analyst/replay_fixtures.py) | Offline replay adapter and its 3 scenarios |
 | [`src/bi_analyst/analytics.py`](src/bi_analyst/analytics.py) | The three deterministic tools |
+| [`src/bi_analyst/mcp_server.py`](src/bi_analyst/mcp_server.py) | Read-only MCP server over the same tools |
 | [`src/bi_analyst/finding_validation.py`](src/bi_analyst/finding_validation.py) | Four-gate claim validation |
 | [`src/bi_analyst/security.py`](src/bi_analyst/security.py) | Egress policy, label tokenization, sensitive-pattern blocking |
 | [`src/bi_analyst/ui.py`](src/bi_analyst/ui.py) · [`app.py`](app.py) | Streamlit UI and launcher |
